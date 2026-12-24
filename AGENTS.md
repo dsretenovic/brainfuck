@@ -1,6 +1,26 @@
 # brainfuck
 
-Read [HANDOFF.md](HANDOFF.md) before starting the interpreter implementation.
+A Brainfuck interpreter in Rust. The command is `bfi`. Everything else is named
+after the repo, `brainfuck`, except the crate: both short names belong to others
+on crates.io, so it's `brainfuck-bfi`.
+
+## Commands
+
+```sh
+cargo run -- program.bf
+cargo fmt --all --check && cargo clippy --all-targets --all-features --locked -- -D warnings && cargo test --all-features --locked
+```
+
+## Layout
+
+- `src/program.rs` parses and `src/machine.rs` runs. Neither knows about files,
+  terminals or options, so the engine is tested on its own.
+- `src/cli.rs` reads the options and draws the help, `src/console.rs` is the
+  program's input and output, and `src/update.rs` is `bfi update`.
+- `tests/random_programs.rs` compares the engine with an interpreter that takes
+  no shortcuts. A new shortcut in the engine needs random programs that use it.
+- `tests/programs/` holds other people's programs under their own licenses. Keep
+  them unchanged.
 
 <!-- playbook:begin -->
 ## How work lands here
