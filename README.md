@@ -7,20 +7,19 @@ Brainfuck interpreter written in Rust.
 
 ## Install
 
-```sh
-brew install dsretenovic/tap/brainfuck
-winget install dsretenovic.brainfuck
-```
+The first release will provide prebuilt binaries for macOS, Linux, and Windows.
 
 ## Usage
 
+The planned command runs a Brainfuck source file directly.
+
 ```sh
-brainfuck --help
+bfi program.bf
 ```
 
 ## Development
 
-The checks this repo runs are in `.github/playbook.toml`.
+The project is at the scaffold stage. See [HANDOFF.md](HANDOFF.md) for the implementation objective, compatibility requirements, and regression fixture.
 
 ## License
 

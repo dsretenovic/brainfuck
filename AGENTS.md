@@ -1,5 +1,7 @@
 # brainfuck
 
+Read [HANDOFF.md](HANDOFF.md) before starting the interpreter implementation.
+
 <!-- playbook:begin -->
 ## How work lands here
 
