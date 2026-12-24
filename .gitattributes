@@ -1,3 +1,6 @@
 * text=auto
 .githooks/* text eol=lf
 *.sh text eol=lf
+# Tests compare these byte for byte.
+tests/fixtures/** -text
+tests/programs/**/*.b -text
