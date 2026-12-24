@@ -1,0 +1,13 @@
+# Facts about this repo for dsretenovic/playbook. Everything else comes from the playbook.
+name = "brainfuck"
+published = true
+
+[[check]]
+stack = "rust"
+
+[release]
+stack = "rust"
+channels = ["homebrew", "winget", "installers", "crates-io"]
+
+[release.homebrew]
+desc = "Brainfuck interpreter written in Rust"
