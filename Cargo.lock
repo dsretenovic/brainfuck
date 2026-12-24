@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "brainfuck-bfi"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "anstream",
  "clap",
