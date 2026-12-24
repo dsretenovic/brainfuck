@@ -7,11 +7,25 @@ Brainfuck interpreter written in Rust.
 
 ## Install
 
-There's no release yet. Until the first one, install from source with [Rust](https://www.rust-lang.org/tools/install) 1.88 or newer:
+```sh
+brew install dsretenovic/tap/brainfuck   # Homebrew, on macOS or Linux
+winget install dsretenovic.brainfuck     # Windows
+cargo install brainfuck-bfi --locked     # crates.io, with Rust 1.88 or newer
+```
+
+Or use the one-line installer, which picks the build for your machine, checks it against the release's `SHA256SUMS` and installs it without `sudo`:
 
 ```sh
-cargo install --locked --git https://github.com/dsretenovic/brainfuck.git
+curl -fsSL https://github.com/dsretenovic/brainfuck/releases/latest/download/brainfuck-installer.sh | sh
 ```
+
+```powershell
+irm https://github.com/dsretenovic/brainfuck/releases/latest/download/brainfuck-installer.ps1 | iex
+```
+
+Set `BRAINFUCK_VERSION` to install a specific version, or `BRAINFUCK_INSTALL_DIR` to choose the folder. The [latest release](https://github.com/dsretenovic/brainfuck/releases/latest) also has the binaries themselves, for macOS, Linux and Windows on Arm and Intel/AMD chips.
+
+`bfi update` moves to the latest release the same way bfi was installed. Microsoft reviews every version before it reaches WinGet, which can take days.
 
 ## Usage
 
