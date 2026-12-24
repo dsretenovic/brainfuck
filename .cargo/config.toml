@@ -1,0 +1,3 @@
+# Windows doesn't come with the Visual C++ runtime, so bfi.exe carries it.
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -9,10 +9,17 @@ stack = "rust"
 stack = "rust"
 binaries = ["bfi"]
 version-output = "bfi {version}"
-channels = ["homebrew", "winget", "installers", "crates-io"]
+# WinGet is out until Microsoft accepts dsretenovic.brainfuck in
+# microsoft/winget-pkgs#516457, because a release after 1.0.0 can't pass its
+# checks before the package exists. Then put "winget" back after "homebrew", and
+# if a release newer than the accepted one is out by then, run:
+# gh workflow run playbook.yml --ref main
+channels = ["homebrew", "installers", "crates-io"]
 
 [release.smoke]
 all = ["{bin} tests/fixtures/2020-post.bf | cmp - tests/fixtures/2020-post.stdout"]
+# bfi.exe carries the Visual C++ runtime (.cargo/config.toml), so it must not ask Windows for it.
+windows = ["! grep -qi vcruntime140 {bin}"]
 
 [release.homebrew]
 desc = "Brainfuck interpreter written in Rust"
