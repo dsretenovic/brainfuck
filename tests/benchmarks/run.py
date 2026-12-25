@@ -24,17 +24,17 @@ COMPETITORS = {
 
 def commands_for(root):
     releases = root / "releases"
-    versions = {"1.0.0", "1.0.1", "1.1.0"}
-    for path in releases.glob("bfi-*"):
-        if match := re.fullmatch(r"bfi-(\d+\.\d+\.\d+)", path.name):
-            versions.add(match[1])
+    # turbofuck was called bfi before 2.0.0.
+    names = {"bfi-1.0.0", "bfi-1.0.1", "bfi-1.1.0"}
+    for path in releases.glob("*"):
+        if re.fullmatch(r"(bfi|turbofuck)-\d+\.\d+\.\d+", path.name):
+            names.add(path.name)
 
-    commands = {"bfi": [root / "candidate"]}
-    for version in sorted(versions, key=lambda v: tuple(map(int, v.split(".")))):
-        name = f"bfi-{version}"
+    commands = {"turbofuck": [root / "candidate"]}
+    for name in sorted(names, key=lambda n: tuple(map(int, n.split("-")[1].split(".")))):
         binary = releases / name
         reported = subprocess.check_output([binary, "--version"], text=True).strip()
-        if reported != f"bfi {version}":
+        if reported != name.replace("-", " "):
             raise RuntimeError(f"{binary} reported {reported!r}")
         commands[name] = [binary]
     commands["naive-c"] = [root / "naive-c/naive"]
@@ -54,7 +54,7 @@ def crashed(error):
 def measure(name, command, program, data):
     args = [*command, program]
     if name == "naive-c":
-        args.extend(["0", "10000000"])  # EOF and tape size, as in bfi.
+        args.extend(["0", "10000000"])  # EOF and tape size, as in turbofuck.
     start = time.perf_counter_ns()
     result = subprocess.run(args, input=data, capture_output=True, timeout=120, check=True)
     elapsed = time.perf_counter_ns() - start
@@ -132,7 +132,7 @@ def compare(program, commands, rounds, writer):
 
 
 def summarize(rows, commands, count):
-    contenders = [name for name in commands if name == "bfi" or name in COMPETITORS]
+    contenders = [name for name in commands if name == "turbofuck" or name in COMPETITORS]
     best = [min(row[name] for name in contenders if row[name] is not None) for row in rows]
     for name in commands:
         complete = [row for row in rows if row[name] is not None]
@@ -143,15 +143,15 @@ def summarize(rows, commands, count):
         if name in contenders:
             wins = sum(row[name] == fastest for row, fastest in zip(rows, best))
             ranking = f"  {wins}/{len(rows)} fastest"
-        if name == "bfi":
-            print(f"bfi  {total}{ranking}", file=sys.stderr)
+        if name == "turbofuck":
+            print(f"turbofuck  {total}{ranking}", file=sys.stderr)
             continue
-        faster = sum(row["bfi"] < row[name] for row in complete)
-        slower = sum(row["bfi"] > row[name] for row in complete)
+        faster = sum(row["turbofuck"] < row[name] for row in complete)
+        slower = sum(row["turbofuck"] > row[name] for row in complete)
         crashes = len(rows) - len(complete)
         ties = len(complete) - faster - slower
         print(
-            f"{name}  {total}{ranking}  bfi wins {faster + crashes}/{count} "
+            f"{name}  {total}{ranking}  turbofuck wins {faster + crashes}/{count} "
             f"({faster} faster, {crashes} by crash), {slower} slower, {ties} tied, "
             f"{count - len(rows)} excluded",
             file=sys.stderr,

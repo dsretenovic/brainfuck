@@ -1,4 +1,4 @@
-//! The built `bfi`, used the way people and scripts use it.
+//! The built `turbofuck`, used the way people and scripts use it.
 
 mod common;
 
@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use common::{bfi, command};
+use common::{command, turbofuck};
 
 const FIXTURE: &str = "tests/fixtures/2020-post.bf";
 const DESCRIPTION: &str = "The fastest Brainfuck interpreter, written in Rust.";
@@ -22,7 +22,7 @@ fn folder(name: &str) -> PathBuf {
 
 /// What a command that succeeds without a complaint prints.
 fn output(args: &[&str], input: &[u8]) -> Vec<u8> {
-    let output = bfi(args, input);
+    let output = turbofuck(args, input);
     assert!(
         output.status.success() && output.stderr.is_empty(),
         "{args:?}: {output:?}"
@@ -47,7 +47,7 @@ fn the_2020_post_prints_exactly_its_recorded_output() {
 fn a_bare_run_prints_help_and_what_is_missing() {
     let shown = String::from_utf8(output(&[], b"")).unwrap();
     assert!(shown.starts_with(DESCRIPTION));
-    assert!(shown.ends_with("\nTo run a program, name its file: bfi program.bf\n"));
+    assert!(shown.ends_with("\nTo run a program, name its file: turbofuck program.bf\n"));
     assert!(!shown.contains('\x1b'), "no colors outside a terminal");
 }
 
@@ -56,7 +56,7 @@ fn every_form_of_help_prints_the_same() {
     let main = output(&["--help"], b"");
     let update = output(&["update", "--help"], b"");
     assert!(main.starts_with(DESCRIPTION.as_bytes()));
-    assert!(update.starts_with(b"Update bfi to the latest release\n"));
+    assert!(update.starts_with(b"Update turbofuck to the latest release\n"));
     for (expected, forms) in [
         (
             main,
@@ -88,7 +88,7 @@ fn every_form_of_help_prints_the_same() {
 
 #[test]
 fn every_form_of_version_prints_the_name_and_version() {
-    let expected = format!("bfi {}\n", env!("CARGO_PKG_VERSION"));
+    let expected = format!("turbofuck {}\n", env!("CARGO_PKG_VERSION"));
     for form in [
         &["--version"][..],
         &["-V"],
@@ -131,7 +131,7 @@ fn mistakes_in_the_command_exit_with_2() {
         (&["update", "now"], "unexpected argument 'now'"),
         (&["help", "nope"], "'nope'"),
     ] {
-        let output = bfi(args, b"");
+        let output = turbofuck(args, b"");
         assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
         let message = message(output, 2);
         assert!(message.contains(complaint), "{args:?}: {message}");
@@ -158,13 +158,16 @@ fn a_program_can_come_from_any_file_or_from_standard_input() {
 
 #[test]
 fn a_program_that_cannot_be_read_is_named() {
-    let missing = message(bfi(&["no-such-program.bf"], b""), 1);
+    let missing = message(turbofuck(&["no-such-program.bf"], b""), 1);
     assert!(
-        missing.starts_with("bfi: can't read no-such-program.bf: "),
+        missing.starts_with("turbofuck: can't read no-such-program.bf: "),
         "{missing}"
     );
-    let folder = message(bfi(&["tests"], b""), 1);
-    assert!(folder.starts_with("bfi: can't read tests: "), "{folder}");
+    let folder = message(turbofuck(&["tests"], b""), 1);
+    assert!(
+        folder.starts_with("turbofuck: can't read tests: "),
+        "{folder}"
+    );
 }
 
 #[test]
@@ -173,34 +176,34 @@ fn unmatched_brackets_are_reported_before_anything_runs() {
     let path = folder.join("broken.bf");
     fs::write(&path, "+.\nprints [ nothing\n  +]] čćž ]\n[").unwrap();
     let name = path.to_str().unwrap();
-    let output = bfi(&[name], b"");
+    let output = turbofuck(&[name], b"");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(
         message(output, 1),
         format!(
-            "bfi: {name}:3:5: unmatched ]\nbfi: {name}:3:11: unmatched ]\nbfi: {name}:4:1: unmatched [\n"
+            "turbofuck: {name}:3:5: unmatched ]\nturbofuck: {name}:3:11: unmatched ]\nturbofuck: {name}:4:1: unmatched [\n"
         )
     );
 
-    let many = message(bfi(&["-"], &[b'['; 12]), 1);
+    let many = message(turbofuck(&["-"], &[b'['; 12]), 1);
     assert_eq!(many.lines().count(), 11);
-    assert!(many.starts_with("bfi: <stdin>:1:1: unmatched [\n"));
-    assert!(many.ends_with("bfi: and 2 more unmatched brackets\n"));
+    assert!(many.starts_with("turbofuck: <stdin>:1:1: unmatched [\n"));
+    assert!(many.ends_with("turbofuck: and 2 more unmatched brackets\n"));
 }
 
 #[test]
 fn leaving_the_tape_is_reported_where_it_happens() {
-    let left = bfi(&["-"], b"+.\n > << +.");
+    let left = turbofuck(&["-"], b"+.\n > << +.");
     assert_eq!(left.stdout, [1], "what it printed before still counts");
     assert_eq!(
         message(left, 1),
-        "bfi: <stdin>:2:5: the pointer moved left of the first cell \
+        "turbofuck: <stdin>:2:5: the pointer moved left of the first cell \
          (--wrap joins the ends of the tape)\n"
     );
-    let right = bfi(&["--tape", "2", "-"], b"+>+>+");
+    let right = turbofuck(&["--tape", "2", "-"], b"+>+>+");
     assert_eq!(
         message(right, 1),
-        "bfi: <stdin>:1:4: the pointer moved right of the last cell, number 2 \
+        "turbofuck: <stdin>:1:4: the pointer moved right of the last cell, number 2 \
          (--tape sets how many there are)\n"
     );
 }

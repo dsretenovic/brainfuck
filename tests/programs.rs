@@ -1,16 +1,16 @@
-//! Programs that other people wrote, run by the built `bfi`.
+//! Programs that other people wrote, run by the built `turbofuck`.
 //!
 //! What they should print is worked out here or comes from their authors, never
 //! from an interpreter. Their sources and licenses are in programs/README.md.
 
 mod common;
 
-use common::bfi;
+use common::turbofuck;
 
 /// What a program prints when it finishes without a complaint.
 fn output(program: &str, options: &[&str], input: impl AsRef<[u8]>) -> String {
     let path = format!("tests/programs/{program}.b");
-    let output = bfi(&[options, &[&path]].concat(), input.as_ref());
+    let output = turbofuck(&[options, &[&path]].concat(), input.as_ref());
     assert!(
         output.status.success() && output.stderr.is_empty(),
         "{program}: {output:?}"
@@ -154,7 +154,7 @@ fn measurements_of_the_tape() {
     // Each prints a character for every cell it reaches, then leaves the tape.
     for (program, cells) in [("tests-left", 0), ("tests-right", 1233)] {
         let path = format!("tests/programs/cristofani/{program}.b");
-        let output = bfi(&["--tape", "1234", &path], b"");
+        let output = turbofuck(&["--tape", "1234", &path], b"");
         assert_eq!(output.status.code(), Some(1), "{program}");
         assert_eq!(output.stdout.len(), cells, "{program}");
     }

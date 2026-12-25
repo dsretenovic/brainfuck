@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
-<title>Time per benchmark. bfi has the shortest bar in every group.</title>
+<title>Time per benchmark. turbofuck has the shortest bar in every group.</title>
 <text x="0.0" y="18.0" fill="#191919" font-size="16" font-weight="600" text-anchor="start">Time per benchmark, lower is better</text>
-<text x="0.0" y="39.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">bfi and the next three fastest Rust interpreters. Each group is scaled to its slowest, and the time under each name is bfi’s.</text>
+<text x="0.0" y="39.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">turbofuck and the next three fastest Rust interpreters. Each group is scaled to its slowest, and the time under each name is turbofuck’s.</text>
 <rect x="0" y="55" width="11" height="11" rx="2" fill="#f47230"/>
-<text x="17.0" y="65.0" fill="#191919" font-size="13" font-weight="600" text-anchor="start">bfi</text>
-<rect x="61" y="55" width="11" height="11" rx="2" fill="#525252"/>
-<text x="78.0" y="65.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">bropt</text>
-<rect x="138" y="55" width="11" height="11" rx="2" fill="#868686"/>
-<text x="155.0" y="65.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">brust</text>
-<rect x="215" y="55" width="11" height="11" rx="2" fill="#b6b6b6"/>
-<text x="232.0" y="65.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">bfrs</text>
+<text x="17.0" y="65.0" fill="#191919" font-size="13" font-weight="600" text-anchor="start">turbofuck</text>
+<rect x="109" y="55" width="11" height="11" rx="2" fill="#525252"/>
+<text x="126.0" y="65.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">bropt</text>
+<rect x="186" y="55" width="11" height="11" rx="2" fill="#868686"/>
+<text x="203.0" y="65.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">brust</text>
+<rect x="263" y="55" width="11" height="11" rx="2" fill="#b6b6b6"/>
+<text x="280.0" y="65.0" fill="#666666" font-size="13" font-weight="400" text-anchor="start">bfrs</text>
 <path d="M48 338.0H912" stroke="#c2c2c2"/>
 <text x="40.0" y="342.0" fill="#666666" font-size="12" font-weight="400" text-anchor="end">0%</text>
 <path d="M48 276.5H912" stroke="#e7e7e7"/>

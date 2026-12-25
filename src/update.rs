@@ -1,9 +1,7 @@
-//! `bfi update`: moves to the latest release through whatever installed bfi.
+//! `turbofuck update`: moves to the latest release through whatever installed it.
 //!
 //! The channel comes from where the executable really is, after following
-//! links: Homebrew's `bin/bfi` is only a link into its `Cellar`. Channels name
-//! the package after the repo, brainfuck, except crates.io, where that name
-//! belongs to someone else.
+//! links: Homebrew's `bin/turbofuck` is only a link into its `Cellar`.
 
 use std::cmp::Ordering;
 use std::env;
@@ -11,19 +9,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LATEST_RELEASE: &str = "https://github.com/dsretenovic/brainfuck/releases/latest";
+const LATEST_RELEASE: &str = "https://github.com/dsretenovic/turbofuck/releases/latest";
 const INSTALLER_SH: &str =
-    "https://github.com/dsretenovic/brainfuck/releases/latest/download/brainfuck-installer.sh";
+    "https://github.com/dsretenovic/turbofuck/releases/latest/download/turbofuck-installer.sh";
 const INSTALLER_PS1: &str =
-    "https://github.com/dsretenovic/brainfuck/releases/latest/download/brainfuck-installer.ps1";
+    "https://github.com/dsretenovic/turbofuck/releases/latest/download/turbofuck-installer.ps1";
 /// Where a version's WinGet manifest appears once Microsoft has accepted it.
-const WINGET_MANIFESTS: &str = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/d/dsretenovic/brainfuck";
-/// The folder WinGet keeps bfi in, for one user, for the whole machine or
+const WINGET_MANIFESTS: &str = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/d/dsretenovic/turbofuck";
+/// The folder WinGet keeps turbofuck in, for one user, for the whole machine or
 /// under a root set in its settings. Those roots can be anywhere.
 const WINGET_FOLDER: &str = "dsretenovic.brainfuck_Microsoft.Winget.Source_8wekyb3d8bbwe";
 const TIMEOUT_SECONDS: &str = "10";
 
-/// How bfi was installed.
+/// How turbofuck was installed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Channel {
     Homebrew,
@@ -31,7 +29,7 @@ enum Channel {
     Cargo,
     /// Built from source (`target/debug` or `target/release`), so there's nothing to update.
     LocalBuild,
-    /// The one-line installer, which put bfi in this folder.
+    /// The one-line installer, which put turbofuck in this folder.
     Installer(PathBuf),
 }
 
@@ -41,7 +39,7 @@ impl Channel {
     fn of(executable: &Path, cargo_bin: Option<&Path>) -> Self {
         let path = executable.to_string_lossy().replace('\\', "/");
         let folder = executable.parent().unwrap_or(Path::new(""));
-        if path.contains("/Cellar/brainfuck/") {
+        if path.contains("/Cellar/turbofuck/") {
             Self::Homebrew
         } else if path
             .split('/')
@@ -58,7 +56,8 @@ impl Channel {
     }
 }
 
-/// `.../target/release/bfi`, `.../target/debug/bfi` or `.../target/<triple>/release/bfi`.
+/// `.../target/release/turbofuck`, `.../target/debug/turbofuck` or
+/// `.../target/<triple>/release/turbofuck`.
 fn is_local_build(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let count = parts.len();
@@ -67,20 +66,20 @@ fn is_local_build(path: &str) -> bool {
         && parts[..count - 2].contains(&"target")
 }
 
-/// The command that updates bfi through its channel.
+/// The command that updates turbofuck through its channel.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Plan {
     /// What does the update, as the user knows it.
     manager: &'static str,
     program: &'static str,
     args: Vec<String>,
-    /// `BRAINFUCK_INSTALL_DIR` for the installer, so it replaces this copy.
+    /// `TURBOFUCK_INSTALL_DIR` for the installer, so it replaces this copy.
     install_dir: Option<PathBuf>,
-    /// Windows can't replace a running program, so bfi starts this and exits.
+    /// Windows can't replace a running program, so turbofuck starts this and exits.
     detach: bool,
 }
 
-/// What updates bfi on this channel; nothing for a local build.
+/// What updates turbofuck on this channel; nothing for a local build.
 fn plan(channel: &Channel, windows: bool) -> Option<Plan> {
     let package = |manager, program, args: &[&str], detach| {
         Some(Plan {
@@ -101,13 +100,13 @@ fn plan(channel: &Channel, windows: bool) -> Option<Plan> {
         Channel::Homebrew => package(
             "Homebrew",
             "brew",
-            &["upgrade", "dsretenovic/tap/brainfuck"],
+            &["upgrade", "dsretenovic/tap/turbofuck"],
             false,
         ),
         Channel::WinGet => package(
             "WinGet",
             "winget",
-            &["upgrade", "--id", "dsretenovic.brainfuck"],
+            &["upgrade", "--id", "dsretenovic.turbofuck"],
             true,
         ),
         Channel::Cargo => package(
@@ -139,18 +138,18 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// The version that GitHub's `releases/latest` redirect points at, such as
-/// `https://github.com/dsretenovic/brainfuck/releases/tag/v1.4.0`.
+/// `https://github.com/dsretenovic/turbofuck/releases/tag/v1.4.0`.
 fn version_from_redirect(address: &str) -> Option<&str> {
     let (_, version) = address.rsplit_once("/releases/tag/v")?;
     parse_version(version).map(|_| version)
 }
 
-/// Runs `bfi update`.
+/// Runs `turbofuck update`.
 pub fn run() -> Result<(), String> {
     let current = env!("CARGO_PKG_VERSION");
     let executable = env::current_exe()
         .and_then(fs::canonicalize)
-        .map_err(|error| format!("can't tell where bfi is installed: {error}"))?;
+        .map_err(|error| format!("can't tell where turbofuck is installed: {error}"))?;
     let channel = Channel::of(&executable, cargo_bin().as_deref());
     let Some(plan) = plan(&channel, cfg!(windows)) else {
         return Err(format!(
@@ -163,11 +162,11 @@ pub fn run() -> Result<(), String> {
         latest_version().map_err(|error| format!("can't check the latest release: {error}"))?;
     match parse_version(&latest).cmp(&parse_version(current)) {
         Ordering::Less => {
-            println!("bfi {current} is newer than the latest release, {latest}.");
+            println!("turbofuck {current} is newer than the latest release, {latest}.");
             return Ok(());
         }
         Ordering::Equal => {
-            println!("bfi {current} is the latest version.");
+            println!("turbofuck {current} is the latest version.");
             return Ok(());
         }
         Ordering::Greater => {}
@@ -177,20 +176,23 @@ pub fn run() -> Result<(), String> {
             .map_err(|error| format!("can't check WinGet for {latest}: {error}"))?
     {
         println!(
-            "bfi {latest} is out, but not on WinGet yet: Microsoft reviews each new version first, \
+            "turbofuck {latest} is out, but not on WinGet yet: Microsoft reviews each new version first, \
              which can take a few days."
         );
         return Ok(());
     }
 
-    println!("Updating bfi {current} to {latest} with {}.", plan.manager);
+    println!(
+        "Updating turbofuck {current} to {latest} with {}.",
+        plan.manager
+    );
     let mut command = update_command(&plan, &latest);
     if plan.detach {
         command
             .spawn()
             .map_err(|error| format!("can't start {}: {error}", plan.program))?;
         println!(
-            "{} finishes the update in this window once bfi has exited.",
+            "{} finishes the update in this window once turbofuck has exited.",
             plan.manager
         );
         return Ok(());
@@ -213,9 +215,9 @@ fn update_command(plan: &Plan, version: &str) -> Command {
     command.args(&plan.args);
     if let Some(folder) = &plan.install_dir {
         command
-            .env("BRAINFUCK_INSTALL_DIR", without_verbatim_prefix(folder))
+            .env("TURBOFUCK_INSTALL_DIR", without_verbatim_prefix(folder))
             // A version pinned earlier must not undo the check for a newer one.
-            .env("BRAINFUCK_VERSION", version);
+            .env("TURBOFUCK_VERSION", version);
     }
     command
 }
@@ -228,7 +230,7 @@ fn latest_version() -> Result<String, String> {
 }
 
 fn on_winget(version: &str) -> Result<bool, String> {
-    let manifest = format!("{WINGET_MANIFESTS}/{version}/dsretenovic.brainfuck.yaml");
+    let manifest = format!("{WINGET_MANIFESTS}/{version}/dsretenovic.turbofuck.yaml");
     match ask(&manifest)?.0.as_str() {
         "200" => Ok(true),
         "404" => Ok(false),
@@ -288,31 +290,31 @@ mod tests {
     }
 
     #[test]
-    fn homebrew_keeps_bfi_in_its_cellar() {
+    fn homebrew_keeps_turbofuck_in_its_cellar() {
         for path in [
-            "/opt/homebrew/Cellar/brainfuck/1.0.0/bin/bfi",
-            "/usr/local/Cellar/brainfuck/1.0.0/bin/bfi",
-            "/home/linuxbrew/.linuxbrew/Cellar/brainfuck/1.0.0/bin/bfi",
+            "/opt/homebrew/Cellar/turbofuck/1.0.0/bin/turbofuck",
+            "/usr/local/Cellar/turbofuck/1.0.0/bin/turbofuck",
+            "/home/linuxbrew/.linuxbrew/Cellar/turbofuck/1.0.0/bin/turbofuck",
         ] {
             assert_eq!(channel(path), Channel::Homebrew, "{path}");
         }
     }
 
     #[test]
-    fn winget_keeps_bfi_in_a_folder_of_its_own() {
+    fn winget_keeps_turbofuck_in_a_folder_of_its_own() {
         for root in [
             r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages",
             r"C:\Program Files\WinGet\Packages",
             r"D:\portable",
             r"\\?\C:\Program Files\WinGet\Packages",
         ] {
-            let path = format!(r"{root}\{WINGET_FOLDER}\bfi.exe");
+            let path = format!(r"{root}\{WINGET_FOLDER}\turbofuck.exe");
             assert_eq!(channel(&path), Channel::WinGet, "{path}");
         }
-        // winget install --location puts bfi straight into the folder.
+        // winget install --location puts turbofuck straight into the folder.
         for path in [
-            r"D:\tools\bfi.exe",
-            r"C:\Program Files\WinGet\Packages\another.package\bfi.exe",
+            r"D:\tools\turbofuck.exe",
+            r"C:\Program Files\WinGet\Packages\another.package\turbofuck.exe",
         ] {
             assert!(matches!(channel(path), Channel::Installer(_)), "{path}");
         }
@@ -321,10 +323,10 @@ mod tests {
     #[test]
     fn local_builds_are_not_updated() {
         for path in [
-            "/home/me/brainfuck/target/release/bfi",
-            "/home/me/brainfuck/target/debug/bfi",
-            "/home/me/brainfuck/target/aarch64-apple-darwin/release/bfi",
-            r"C:\src\brainfuck\target\release\bfi.exe",
+            "/home/me/turbofuck/target/release/turbofuck",
+            "/home/me/turbofuck/target/debug/turbofuck",
+            "/home/me/turbofuck/target/aarch64-apple-darwin/release/turbofuck",
+            r"C:\src\turbofuck\target\release\turbofuck.exe",
         ] {
             assert_eq!(channel(path), Channel::LocalBuild, "{path}");
         }
@@ -333,10 +335,10 @@ mod tests {
 
     #[test]
     fn cargo_and_the_installer_are_told_apart_by_folder() {
-        assert_eq!(channel("/home/me/.cargo/bin/bfi"), Channel::Cargo);
+        assert_eq!(channel("/home/me/.cargo/bin/turbofuck"), Channel::Cargo);
         for folder in ["/home/me/.local/bin", "/usr/local/bin"] {
             assert_eq!(
-                channel(&format!("{folder}/bfi")),
+                channel(&format!("{folder}/turbofuck")),
                 Channel::Installer(folder.into())
             );
         }
@@ -348,25 +350,25 @@ mod tests {
             (
                 Channel::Homebrew,
                 false,
-                "brew upgrade dsretenovic/tap/brainfuck",
+                "brew upgrade dsretenovic/tap/turbofuck",
                 false,
             ),
             (
                 Channel::WinGet,
                 true,
-                "winget upgrade --id dsretenovic.brainfuck",
+                "winget upgrade --id dsretenovic.turbofuck",
                 true,
             ),
             (
                 Channel::Cargo,
                 false,
-                "cargo install brainfuck-bfi --locked",
+                "cargo install turbofuck --locked",
                 false,
             ),
             (
                 Channel::Cargo,
                 true,
-                "cargo install brainfuck-bfi --locked",
+                "cargo install turbofuck --locked",
                 true,
             ),
         ] {
@@ -391,8 +393,8 @@ mod tests {
             let command = update_command(&plan, "1.4.0");
             let variables: Vec<_> = command.get_envs().collect();
             for (name, value) in [
-                ("BRAINFUCK_INSTALL_DIR", "/home/me/.local/bin"),
-                ("BRAINFUCK_VERSION", "1.4.0"),
+                ("TURBOFUCK_INSTALL_DIR", "/home/me/.local/bin"),
+                ("TURBOFUCK_VERSION", "1.4.0"),
             ] {
                 assert!(variables.contains(&(name.as_ref(), Some(value.as_ref()))));
             }
@@ -404,12 +406,12 @@ mod tests {
     fn a_failed_download_runs_no_part_of_the_installer() {
         use std::os::unix::fs::PermissionsExt;
 
-        let folder = env::temp_dir().join(format!("bfi-update-test-{}", std::process::id()));
+        let folder = env::temp_dir().join(format!("turbofuck-update-test-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         let curl = folder.join("curl");
         let install = |exit_code: u8| {
             let script = format!(
-                "#!/bin/sh\necho 'echo \"$BRAINFUCK_VERSION\" > \"$BRAINFUCK_INSTALL_DIR/ran\"'\nexit {exit_code}\n"
+                "#!/bin/sh\necho 'echo \"$TURBOFUCK_VERSION\" > \"$TURBOFUCK_INSTALL_DIR/ran\"'\nexit {exit_code}\n"
             );
             fs::write(&curl, script).unwrap();
             fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -440,7 +442,7 @@ mod tests {
 
     #[test]
     fn the_latest_release_comes_from_the_redirect() {
-        let releases = "https://github.com/dsretenovic/brainfuck/releases";
+        let releases = "https://github.com/dsretenovic/turbofuck/releases";
         assert_eq!(
             version_from_redirect(&format!("{releases}/tag/v1.4.0")),
             Some("1.4.0")
@@ -452,7 +454,10 @@ mod tests {
     #[test]
     fn the_installer_folder_drops_the_verbatim_prefix() {
         for (path, ordinary) in [
-            (r"\\?\C:\Programs\bfi\bin", r"C:\Programs\bfi\bin"),
+            (
+                r"\\?\C:\Programs\turbofuck\bin",
+                r"C:\Programs\turbofuck\bin",
+            ),
             (r"\\?\UNC\server\bin", r"\\?\UNC\server\bin"),
             ("/usr/local/bin", "/usr/local/bin"),
         ] {

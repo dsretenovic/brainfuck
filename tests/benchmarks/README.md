@@ -1,8 +1,8 @@
 # Rust Brainfuck interpreter benchmarks
 
-**bfi was the fastest of seven Rust interpreters on all 12 programs.** On an Apple M5 Pro, the sum of its median times was **3.41 seconds**. The runner-up, bropt, took **6.12 seconds**. Excluding Counter, bfi still led with 3.40 seconds against bropt’s 4.72 seconds.
+**turbofuck was the fastest of seven Rust interpreters on all 12 programs.** On an Apple M5 Pro, the sum of its median times was **3.41 seconds**. The runner-up, bropt, took **6.12 seconds**. Excluding Counter, turbofuck still led with 3.40 seconds against bropt’s 4.72 seconds.
 
-We tested the interpreter released in [1.2.0](https://github.com/dsretenovic/brainfuck/releases/tag/v1.2.0). All seven interpreters ran without a JIT. We used this suite during development. Different workloads or hardware can change the ranking.
+We tested the interpreter released in [1.2.0](https://github.com/dsretenovic/turbofuck/releases/tag/v1.2.0), when turbofuck was still called `bfi`. All seven interpreters ran without a JIT. We used this suite during development. Different workloads or hardware can change the ranking.
 
 [Raw samples in nanoseconds](results.csv) · [Previous releases and C](#previous-releases-and-c) · [Method](#method) · [Run the benchmarks](#run-the-benchmarks)
 
@@ -10,12 +10,12 @@ We tested the interpreter released in [1.2.0](https://github.com/dsretenovic/bra
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="chart-dark.svg">
-  <img alt="Bar chart of the time per benchmark for bfi, bropt, brust and bfrs. bfi has the shortest bar on all 12 programs." src="chart-light.svg">
+  <img alt="Bar chart of the time per benchmark for turbofuck, bropt, brust and bfrs. turbofuck has the shortest bar on all 12 programs." src="chart-light.svg">
 </picture>
 
-Each row shows median wall time in milliseconds. **Bold** marks the fastest interpreter. Totals use the unrounded medians. For each program, even bfi’s slowest timed run finished ahead of every other interpreter’s fastest completed run.
+Each row shows median wall time in milliseconds. **Bold** marks the fastest interpreter. Totals use the unrounded medians. For each program, even turbofuck’s slowest timed run finished ahead of every other interpreter’s fastest completed run.
 
-| Program | bfi | bropt | brust | bfrs | rbf | bfit | mdl |
+| Program | turbofuck | bropt | brust | bfrs | rbf | bfit | mdl |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Collatz | **735.72** | 776.77 | 1,391.94 | 1,798.26 | 2,150.24 | 1,869.27 | 2,518.77 |
 | Counter | **4.78** | 1,396.54 | 2,064.76 | 2,240.64 | 3,664.53 | 2,098.33 | 4,183.90 |
@@ -32,15 +32,15 @@ Each row shows median wall time in milliseconds. **Bold** marks the fastest inte
 | Total | **3,407.45** | 6,121.30 | 10,062.17 | 12,735.88 | 15,245.44 | — | — |
 | Without Counter | **3,402.68** | 4,724.76 | 7,997.42 | 10,495.24 | 11,580.90 | — | — |
 
-**Two interpreters crashed on awib-0.4.** Both bfit and mdl panicked during warm-up. They have no suite total. On that program bfi also beat all four competitors that finished.
+**Two interpreters crashed on awib-0.4.** Both bfit and mdl panicked during warm-up. They have no suite total. On that program turbofuck also beat all four competitors that finished.
 
-**Long is included.** The program prints the cell value 202 once. bfi, bfrs, rbf and bfit write the byte `CA`. The other three interpret 202 as the character `Ê` and write UTF-8 bytes `C3 8A`. The [CSV](results.csv) marks those three results as `different` and the comparison accepts both encodings.
+**Long is included.** The program prints the cell value 202 once. turbofuck, bfrs, rbf and bfit write the byte `CA`. The other three interpret 202 as the character `Ê` and write UTF-8 bytes `C3 8A`. The [CSV](results.csv) marks those three results as `different` and the comparison accepts both encodings.
 
 ## Previous releases and C
 
 1.2.0 matched all three earlier releases and the plain C interpreter byte for byte on every program. It ran faster on each one, cutting the total time by **37.5%** compared with 1.1.0. Times are in milliseconds.
 
-| Program | bfi 1.2.0 | 1.1.0 | 1.0.1 | 1.0.0 | Naïve C |
+| Program | turbofuck 1.2.0 | 1.1.0 | 1.0.1 | 1.0.0 | Naïve C |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Collatz | **735.72** | 1,007.76 | 1,643.89 | 1,644.31 | 3,116.10 |
 | Counter | **4.78** | 6.47 | 2,424.12 | 2,416.95 | 3,968.81 |
@@ -56,13 +56,13 @@ Each row shows median wall time in milliseconds. **Bold** marks the fastest inte
 | awib-0.4 | **12.60** | 18.04 | 17.82 | 17.89 | 106.32 |
 | Total | **3,407.45** | 5,451.59 | 14,743.23 | 14,710.70 | 64,455.89 |
 
-In the earlier [five-interpreter comparison](https://github.com/dsretenovic/brainfuck/blob/6dd7aa6d220774c0c132cc6ffaadfdef9d9a69c5/tests/benchmarks/README.md), 1.1.0 won three programs. We kept those [original samples](results-1.1.0.csv) and timed 1.1.0 again alongside 1.2.0 for the table above.
+In the earlier [five-interpreter comparison](https://github.com/dsretenovic/turbofuck/blob/6dd7aa6d220774c0c132cc6ffaadfdef9d9a69c5/tests/benchmarks/README.md), 1.1.0 won three programs. We kept those [original samples](results-1.1.0.csv) and timed 1.1.0 again alongside 1.2.0 for the table above.
 
-## How bfi speeds up loops
+## How turbofuck speeds up loops
 
-- **Counter** revisits the same cells many times. After 8,192 back jumps, bfi can try a loop without input or output on a private copy of 28 cells. It reuses completed iterations only when the loop returns to its starting position and the entire input window matches.
-- **SelfInt** scans for zeros. When a program changes the zero it found and scans back with the opposite stride, bfi can skip the cells it already knows are nonzero.
-- **Short loops** with no input or output can reuse a result when they stay within eight cells, return to their starting cell and all eight initial values match. At a tape edge, bfi can fall back to the original instructions to preserve wrapping and error locations.
+- **Counter** revisits the same cells many times. After 8,192 back jumps, turbofuck can try a loop without input or output on a private copy of 28 cells. It reuses completed iterations only when the loop returns to its starting position and the entire input window matches.
+- **SelfInt** scans for zeros. When a program changes the zero it found and scans back with the opposite stride, turbofuck can skip the cells it already knows are nonzero.
+- **Short loops** with no input or output can reuse a result when they stay within eight cells, return to their starting cell and all eight initial values match. At a tape edge, turbofuck can fall back to the original instructions to preserve wrapping and error locations.
 
 The [randomized tests](../random_programs.rs) compare the optimized engine with an interpreter that executes individual commands.
 
@@ -83,11 +83,11 @@ We ran [bropt’s 12 programs and inputs](https://github.com/void-hoge/bropt/tre
 
 The Rust builds use their release profiles, 8-bit cells and default optimizations. bropt’s optional safety checks are off. bfrs gets 65,536 cells instead of its default 256. The runner removes its mandatory timing line from stdout before comparing bytes. The C baseline precomputes bracket jumps and executes one command at a time. The [included C source](naive.c) adds input checks to the local version used for this run.
 
-The runner checks that output is stable across repetitions. It requires bfi and all baselines to match bfi 1.0.1. The only accepted difference is the encoding of Long described above. Any other unexpected output from a competitor excludes that program from the comparison. A crash counts as a win for bfi if bfi finishes and passes the output checks. A timeout, an ordinary command error or a failure of bfi or a baseline stops the run. All 12 programs qualified.
+The runner checks that output is stable across repetitions. It requires turbofuck and all baselines to match 1.0.1. The only accepted difference is the encoding of Long described above. Any other unexpected output from a competitor excludes that program from the comparison. A crash counts as a win for turbofuck if turbofuck finishes and passes the output checks. A timeout, an ordinary command error or a failure of turbofuck or a baseline stops the run. All 12 programs qualified.
 
 ## Run the benchmarks
 
-Run the following from the root of a clone with the release tags available. You need macOS or Linux, Git, Cargo, a C compiler, curl, tar and Python 3.9 or newer. These commands build 1.2.0 and the three earlier releases in a temporary directory. To try your own revision, change `revision`. The runner also picks up any additional `releases/bfi-X.Y.Z` binaries and checks their versions.
+Run the following from the root of a clone with the release tags available. You need macOS or Linux, Git, Cargo, a C compiler, curl, tar and Python 3.9 or newer. These commands build 1.2.0 and the three earlier releases in a temporary directory. To try your own revision, change `revision`, and from 2.0.0 on also change `bfi` to `turbofuck` in the lines that build it. The runner also picks up any additional `releases/bfi-X.Y.Z` or `releases/turbofuck-X.Y.Z` binaries and checks their versions.
 
 ```sh
 bench=$(mktemp -d)
