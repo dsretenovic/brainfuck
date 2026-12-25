@@ -3,20 +3,12 @@
 [![CI](https://github.com/dsretenovic/brainfuck/actions/workflows/playbook.yml/badge.svg)](https://github.com/dsretenovic/brainfuck/actions/workflows/playbook.yml)
 [![Latest release](https://img.shields.io/github/v/release/dsretenovic/brainfuck)](https://github.com/dsretenovic/brainfuck/releases/latest)
 
-The fastest of seven Rust Brainfuck interpreters on all 12 benchmarks.
----------------------------------------------------------------------
+The fastest Brainfuck interpreter, written in Rust.
+---------------------------------------------------
 
-`bfi` runs Brainfuck on macOS, Linux and Windows without a JIT. On an Apple M5 Pro, it ran Mandelbrot in **847 ms**. Across [all 12 programs](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks), its median times added up to **3.41 seconds**, compared with **6.12 seconds** for the runner-up, `bropt`.
+`bfi` runs Brainfuck programs in your terminal, on macOS, Linux and Windows. See [how it compares](#performance) with other interpreters.
 
 ## Install
-
-The 1.1.0 release predates the [optimizations measured here](https://github.com/dsretenovic/brainfuck/pull/22). To run the code on `main`, install from source with Rust 1.88 or newer.
-
-```sh
-cargo install --git https://github.com/dsretenovic/brainfuck --locked brainfuck-bfi
-```
-
-For the latest published release, use your package manager.
 
 ```sh
 brew install dsretenovic/tap/brainfuck   # Homebrew, on macOS or Linux
@@ -76,18 +68,14 @@ The exit status is 0 when the program reaches its end, 1 when it can't be read o
 
 ## Performance
 
-**12 programs, 12 wins.** We compared [`bfi` at `060f7c9`](https://github.com/dsretenovic/brainfuck/commit/060f7c9cb5b5b34c55b58f405022b3ca3e93eba9) with six other Rust interpreters running without a JIT. Each time below is the median of five runs after one warm-up, including startup, parsing and output.
+`bfi` gets through all the common Brainfuck benchmarks, like Mandelbrot, Collatz, Counter, Factor and Sudoku, in **3.4 seconds** total. The next fastest interpreter takes 6.1 seconds, and a naive one written in C takes 64.5.
 
-| Program | bfi | Next fastest | bfi 1.1.0 |
-| --- | ---: | ---: | ---: |
-| Mandelbrot | **847.23 ms** | 895.51 ms (bropt) | 1,309.17 ms |
-| Sudoku | **381.14 ms** | 420.89 ms (bropt) | 717.36 ms |
-| Factor | **879.95 ms** | 1,030.12 ms (bropt) | 1,727.98 ms |
-| EasyOpt | **2.66 ms** | 28.21 ms (brust) | 34.65 ms |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dsretenovic/brainfuck/main/tests/benchmarks/chart-dark.svg">
+  <img alt="Bar chart of the time per benchmark for bfi, bropt, brust and bfrs. bfi has the shortest bar on all 12 programs." src="https://raw.githubusercontent.com/dsretenovic/brainfuck/main/tests/benchmarks/chart-light.svg">
+</picture>
 
-On the Apple M5 Pro, this build took **37.5% less time** than the published 1.1.0 release across the suite and produced identical output on every program. Other programs and processors can give different rankings.
-
-[All timings and reproduction steps](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks) · [Raw samples](https://github.com/dsretenovic/brainfuck/blob/main/tests/benchmarks/results.csv)
+These times are from an Apple M5 Pro. The [full benchmarks](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks) have every program, every interpreter and the steps to run them yourself.
 
 ## Development
 
