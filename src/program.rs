@@ -6,6 +6,10 @@
 
 use std::fmt;
 
+mod patterns;
+pub(crate) use patterns::{Change, CopyCell, Lookup, Motion, Search, Travel, Walk};
+pub use patterns::{Effect, Sweep};
+
 /// One step of a program: move the pointer, then act on the cell it reached.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Step {
@@ -26,6 +30,8 @@ pub enum Action {
     Set(u32),
     /// Move until a zero, adding to each cell before leaving it.
     Scan { end: usize, change: u32 },
+    /// Find a zero, change it, then search in the opposite direction.
+    ReturnScan { turn: usize, change: u32 },
     /// A transfer to just one cell, such as `[->+<]`.
     Move { end: usize, to: i32 },
     /// A transfer that adds the source to two different cells.
@@ -38,6 +44,28 @@ pub enum Action {
     Input,
     /// `[`: when the cell is 0, continue after the `]` at this index.
     Open(usize),
+    /// Add, then move and test the closing bracket in one step.
+    AddClose {
+        start: usize,
+        amount: u32,
+        shift: i16,
+    },
+    /// Set the cell before a loop of scans and additions.
+    SetWalk { walk: usize, value: u32, shift: i16 },
+    /// A loop that follows a sequence of scans.
+    Walk(usize),
+    /// Use a scratch cell to copy without consuming the source.
+    Copy(usize),
+    /// Clear a second cell if the first was nonzero.
+    IfClear { end: usize, to: i32 },
+    /// Clear a nonzero cell and add to a neighbor once.
+    IfAdd { end: usize, to: i16, amount: i16 },
+    /// A moving loop whose nested tests depend on a single byte.
+    Lookup(usize),
+    /// A loop that can be replayed given its initial cells.
+    Local { end: usize, slot: u32 },
+    /// Remember the final cells when a local loop exits.
+    Save { start: usize, slot: u32 },
     /// `]`: unless the cell is 0, continue after the `[` at this index.
     Close(usize),
     /// A back edge where a long run of iterations can be remembered.
@@ -141,56 +169,6 @@ impl Transfer {
     }
 }
 
-/// A scan like `[>+>>[<<<<+>>>>-]>]`. It advances four cells at a
-/// time, incrementing a neighbor and moving another cell along with it.
-/// Offsets are relative to the cell tested at the start of each round.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Sweep {
-    pub end: usize,
-    pub stride: isize,
-    pub left: isize,
-    pub right: isize,
-    pub add: Option<(isize, u32)>,
-    pub moves: Vec<(isize, isize)>,
-}
-
-impl Sweep {
-    fn of(steps: &[Step], start: usize, end: usize) -> Option<Self> {
-        let (mut at, mut left, mut right) = (0, 0, 0);
-        let mut add = None;
-        let mut moves = Vec::new();
-        let mut i = start + 1;
-        while i <= end {
-            at += steps[i].by;
-            left = left.min(at);
-            right = right.max(at);
-            match steps[i].action {
-                Action::Stay | Action::Close(_) | Action::Repeat(_) => {}
-                Action::Add(amount) if moves.is_empty() && add.is_none() => {
-                    add = Some((at, amount))
-                }
-                Action::Move { end: close, to } if moves.len() < 2 => {
-                    let target = at + to as isize;
-                    left = left.min(target);
-                    right = right.max(target);
-                    moves.push((at, target));
-                    i = close;
-                }
-                _ => return None,
-            }
-            i += 1;
-        }
-        (at != 0).then_some(Self {
-            end,
-            stride: at,
-            left,
-            right,
-            add,
-            moves,
-        })
-    }
-}
-
 /// A bracket without a partner, by its offset in the source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unmatched {
@@ -229,12 +207,19 @@ impl fmt::Display for Location {
     }
 }
 
+/// How many consecutive cells a local loop may use.
+pub(crate) const LOCAL_CELLS: usize = 8;
+
 /// A parsed program.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Program {
     pub steps: Vec<Step>,
     pub transfers: Vec<Transfer>,
     pub sweeps: Vec<Sweep>,
+    pub(crate) lookups: Vec<Lookup>,
+    pub(crate) copies: Vec<CopyCell>,
+    pub(crate) walks: Vec<Walk>,
+    pub(crate) locals: Vec<isize>,
     /// Where each step starts in the source.
     offsets: Vec<usize>,
 }
@@ -280,9 +265,19 @@ impl Program {
         }
     }
 
+    /// Keep the original steps in place. An optimized loop can then fall
+    /// through to its body if its assumptions fail at runtime.
+    fn specialize(&mut self) {
+        self.transfers_and_back_edges();
+        self.moving_loops();
+        self.local_loops();
+        self.conditionals();
+        self.combine_steps();
+    }
+
     /// Inner transfers are needed to analyze their enclosing loops. Once
     /// parsing is done, inline the most frequent kinds in the step itself.
-    fn specialize(&mut self) {
+    fn transfers_and_back_edges(&mut self) {
         let mut next_io = self.steps.len();
         for i in (0..self.steps.len()).rev() {
             let index = match self.steps[i].action {
@@ -319,22 +314,178 @@ impl Program {
                 _ => {}
             }
         }
+    }
+
+    fn moving_loops(&mut self) {
         // Only the outermost loop without I/O in each region needs a cache.
         let mut covered = 0;
         for i in 0..self.steps.len() {
             let Action::Open(end) = self.steps[i].action else {
                 continue;
             };
-            if let Some(sweep) = Sweep::of(&self.steps, i, end) {
+            if let Some(lookup) = Lookup::of(&self.steps, i, end) {
+                self.steps[i].action = Action::Lookup(self.lookups.len());
+                self.lookups.push(lookup);
+            } else if let Some(sweep) = Sweep::of(self, i, end) {
                 self.steps[i].action = Action::Sweep(self.sweeps.len());
                 self.sweeps.push(sweep);
+            } else if let Some(walk) = Walk::of(self, i, end) {
+                self.steps[i].action = Action::Walk(self.walks.len());
+                self.walks.push(walk);
             }
-            if i < covered || matches!(self.steps[i].action, Action::Sweep(_)) {
+            if i < covered || !matches!(self.steps[i].action, Action::Open(_)) {
                 self.steps[end].action = Action::Close(i);
             } else if matches!(self.steps[end].action, Action::Repeat(_)) {
                 covered = end;
             }
         }
+    }
+
+    fn local_loops(&mut self) {
+        // Ignore very small loops where the cost of a cache miss dominates.
+        // Cap the work spent analyzing a single loop, even at extreme depth.
+        for i in 0..self.steps.len() {
+            let Action::Open(end) = self.steps[i].action else {
+                continue;
+            };
+            if !(6..=160).contains(&(end - i)) {
+                continue;
+            }
+            if let Some(left) = self.local(i, end) {
+                let Ok(slot) = u32::try_from(self.locals.len()) else {
+                    break;
+                };
+                self.locals.push(left);
+                self.steps[i].action = Action::Local { end, slot };
+                self.steps[end].action = Action::Save { start: i, slot };
+            }
+        }
+    }
+
+    /// Turn a guarded addition or clearing transfer into a conditional
+    /// update of a single neighbor.
+    fn conditionals(&mut self) {
+        for i in 0..self.steps.len() {
+            match self.steps[i].action {
+                Action::Open(end) if end == i + 3 => {
+                    if let [
+                        Step {
+                            by: 0,
+                            action: Action::Set(0),
+                        },
+                        Step {
+                            by,
+                            action: Action::Add(v),
+                        },
+                        Step { by: back, .. },
+                    ] = self.steps[i + 1..=end]
+                        && by != 0
+                        && by == -back
+                        && let Ok(to) = i16::try_from(by)
+                        && let Ok(amount) = i16::try_from(v as i32)
+                    {
+                        self.steps[i].action = Action::IfAdd { end, to, amount };
+                    }
+                }
+                Action::Transfer(index) => {
+                    let t = &self.transfers[index];
+                    if let [(to, 0)] = *t.sets.as_slice()
+                        && t.adds.is_empty()
+                        && (t.left, t.right) == (to.min(0), to.max(0))
+                        && let Ok(to) = i32::try_from(to)
+                    {
+                        self.steps[i].action = Action::IfClear { end: t.end, to };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Look ahead in source order so the steps of a copy are still visible.
+    fn combine_steps(&mut self) {
+        for i in 0..self.steps.len().saturating_sub(1) {
+            let Step { by, action } = self.steps[i + 1];
+            match (self.steps[i].action, action) {
+                (Action::Scan { end, change: 0 }, _) => {
+                    if let Some(
+                        [
+                            Step {
+                                by: 0,
+                                action: Action::Add(change),
+                            },
+                            Step {
+                                by: 0,
+                                action:
+                                    Action::Scan {
+                                        end: back,
+                                        change: 0,
+                                    },
+                            },
+                        ],
+                    ) = self.steps.get(end + 1..=end + 2)
+                        && self.steps[end].by == -self.steps[*back].by
+                    {
+                        self.steps[i].action = Action::ReturnScan {
+                            turn: end,
+                            change: *change,
+                        };
+                    }
+                }
+                (Action::Add(amount), Action::Close(start)) => {
+                    if let Ok(shift) = i16::try_from(by) {
+                        self.steps[i].action = Action::AddClose {
+                            start,
+                            amount,
+                            shift,
+                        };
+                    }
+                }
+                (Action::Set(value), Action::Walk(walk)) => {
+                    if let Ok(shift) = i16::try_from(by) {
+                        self.steps[i].action = Action::SetWalk { walk, value, shift };
+                    }
+                }
+                (Action::Set(0), _) => {
+                    if let Some(copy) = CopyCell::of(&self.steps, i) {
+                        self.steps[i].action = Action::Copy(self.copies.len());
+                        self.copies.push(copy);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Every nested loop must return to its guard. A single pass over the
+    /// moves then gives the complete set of cells the whole loop can touch.
+    fn local(&self, start: usize, end: usize) -> Option<isize> {
+        let (mut at, mut left, mut right) = (0, 0, 0);
+        for i in start + 1..=end {
+            let step = self.steps[i];
+            at += step.by;
+            left = left.min(at);
+            right = right.max(at);
+            if (right - left) as usize >= LOCAL_CELLS {
+                return None;
+            }
+            match step.action {
+                Action::Input
+                | Action::Output
+                | Action::Scan { .. }
+                | Action::Sweep(_)
+                | Action::Walk(_)
+                | Action::Lookup(_) => return None,
+                Action::Close(open) | Action::Repeat(open) => {
+                    // Check the net displacement of every nested loop separately.
+                    if self.steps[open + 1..=i].iter().map(|s| s.by).sum::<isize>() != 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (at == 0).then_some(left)
     }
 
     /// Where a step starts in the source.
@@ -462,6 +613,44 @@ mod tests {
         assert_eq!(steps(">>>+"), 1, "a move joins the command after it");
         assert_eq!(steps("><"), 2, "the first move can leave the tape");
         assert_eq!(steps("> >"), 2, "either move can be the one that does");
+    }
+
+    #[test]
+    fn shortcuts_cover_common_loop_shapes() {
+        use Action::*;
+        let first = |source: &[u8]| Program::parse(source).unwrap().steps[0].action;
+        assert!(matches!(first(b"[>>]+[<<]"), ReturnScan { .. }));
+        assert!(matches!(first(b"[>>]+[<]"), Scan { .. }));
+        assert!(matches!(first(b"[>]+[-<]"), Scan { .. }));
+        assert!(matches!(first(b"[[-]>+<]"), IfAdd { .. }));
+        assert!(matches!(first(b"[->>[-]<<]"), IfClear { .. }));
+        assert!(matches!(first(b"[->[->+<]<]"), Local { .. }));
+        assert!(matches!(first(b"[>[->+<[->>+<<[->+<]]]>>]"), Lookup(_)));
+        assert!(matches!(first(b"[-]>[+[->>]>+<]"), SetWalk { .. }));
+        assert!(matches!(first(b"[>[<]>[->]<->+]"), Walk(_)));
+        assert!(matches!(first(b"[-[->>+<<]>>]"), Sweep(_)));
+        let program = Program::parse(b"[-]>[-]<<[->+>+<<]>>[-<<+>>]<[->>[-]<<]").unwrap();
+        let Copy(copy) = program.steps[0].action else {
+            panic!("missing copy")
+        };
+        assert!(program.copies[copy].clear.is_some());
+    }
+
+    #[test]
+    fn a_replayed_loop_must_be_local_even_when_inner_loops_are_skipped() {
+        for source in [
+            "[->.[->+<]<]",
+            "[->,[->+<]<]",
+            "[->[>]<<]",
+            "[->[->+>]<<]",
+            "[->>>>>>>[->+<]<<<<<<<]",
+        ] {
+            let program = Program::parse(source.as_bytes()).unwrap();
+            assert!(
+                !matches!(program.steps[0].action, Action::Local { .. }),
+                "{source}"
+            );
+        }
     }
 
     #[test]

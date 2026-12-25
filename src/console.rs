@@ -4,7 +4,9 @@
 //! as soon as the program prints it and, on Windows, the two conversions its
 //! console needs.
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, LineWriter, Read, Write};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 /// Standard input, as the program reads it.
 pub fn input() -> Box<dyn Read> {
@@ -16,16 +18,81 @@ pub fn input() -> Box<dyn Read> {
     }
 }
 
-/// Standard output, as the program writes it. Files and pipes get it a line at
-/// a time: a larger buffer would hold back a slow program's output for hours.
+/// A terminal sees each byte immediately. On a pipe or file, group short
+/// lines into blocks, still flushing before input, on exit and on errors.
 pub fn output() -> Box<dyn Write> {
-    let stdout = io::stdout().lock();
+    let stdout = io::stdout();
     if !stdout.is_terminal() {
-        Box::new(stdout)
+        match Blocks::new(stdout) {
+            Ok(blocks) => Box::new(LineWriter::new(blocks)),
+            Err(_) => Box::new(io::stdout().lock()),
+        }
     } else if cfg!(windows) {
-        Box::new(Text::new(Immediate(stdout)))
+        Box::new(Text::new(Immediate(stdout.lock())))
     } else {
-        Box::new(Immediate(stdout))
+        Box::new(Immediate(stdout.lock()))
+    }
+}
+
+/// LineWriter delivers whole lines here. A program may spend hours on
+/// its next line, so even a partial block has to reach the reader promptly.
+struct Blocks<W: Write> {
+    state: Arc<Mutex<io::Result<BufWriter<W>>>>,
+    ready: mpsc::SyncSender<()>,
+}
+
+impl<W: Write + Send + 'static> Blocks<W> {
+    fn new(output: W) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new(Ok(BufWriter::new(output))));
+        let shared = Arc::clone(&state);
+        // Sleep only when there is output. Dropping the sender ends the
+        // worker. The final flush in machine::run is synchronous.
+        let (ready, timer) = mpsc::sync_channel(1);
+        std::thread::Builder::new().spawn(move || {
+            while timer.recv().is_ok() {
+                std::thread::sleep(Duration::from_millis(10));
+                let mut state = shared.lock().unwrap();
+                let Ok(buffer) = &mut *state else { break };
+                if !buffer.buffer().is_empty()
+                    && let Err(error) = buffer.flush()
+                {
+                    *state = Err(error);
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { state, ready })
+    }
+}
+
+impl<W: Write> Blocks<W> {
+    fn with_buffer<T>(&self, f: impl FnOnce(&mut BufWriter<W>) -> io::Result<T>) -> io::Result<T> {
+        let mut state = self.state.lock().unwrap();
+        match &mut *state {
+            Ok(buffer) => f(buffer),
+            Err(error) => {
+                let kind = error.kind();
+                Err(std::mem::replace(error, io::Error::from(kind)))
+            }
+        }
+    }
+}
+
+impl<W: Write> Write for Blocks<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.with_buffer(|buffer| {
+            let empty = buffer.buffer().is_empty();
+            let count = buffer.write(bytes)?;
+            if empty && !buffer.buffer().is_empty() {
+                // An outstanding notification covers the new bytes too.
+                let _ = self.ready.try_send(());
+            }
+            Ok(count)
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.with_buffer(Write::flush)
     }
 }
 
@@ -111,6 +178,43 @@ impl<W: Write> Write for Text<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Pipe(mpsc::Sender<Vec<u8>>);
+
+    impl Write for Pipe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .send(bytes.to_vec())
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn complete_lines_reach_the_reader_even_if_the_program_pauses() {
+        let (sender, reader) = mpsc::channel();
+        let mut output = LineWriter::new(Blocks::new(Pipe(sender)).unwrap());
+        output.write_all(b"ready\nmore").unwrap();
+        assert_eq!(
+            reader.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"ready\n"
+        );
+        output.flush().unwrap();
+        assert_eq!(
+            reader.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"more"
+        );
+        drop(reader);
+        output.write_all(b"closed\n").unwrap();
+        assert_eq!(
+            output.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 
     /// What a console shows for these writes, one after the other.
     fn shown(writes: &[&[u8]]) -> String {
