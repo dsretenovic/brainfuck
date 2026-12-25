@@ -1,95 +1,120 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
-<title>Time per benchmark for turbofuck, tritium, bropt and brust.</title>
-<text x="0.0" y="18.0" fill="#efefef" font-size="16" font-weight="600" text-anchor="start">Time per benchmark, lower is better</text>
-<text x="0.0" y="39.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">turbofuck and the next three fastest interpreters. Each group is scaled to its slowest, and the time under each name is turbofuck’s.</text>
-<rect x="0" y="55" width="11" height="11" rx="2" fill="#e76624"/>
-<text x="17.0" y="65.0" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">turbofuck</text>
-<rect x="109" y="55" width="11" height="11" rx="2" fill="#c4c4c4"/>
-<text x="126.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">tritium</text>
-<rect x="202" y="55" width="11" height="11" rx="2" fill="#929292"/>
-<text x="219.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">bropt</text>
-<rect x="279" y="55" width="11" height="11" rx="2" fill="#636363"/>
-<text x="296.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">brust</text>
-<path d="M48 338.0H912" stroke="#474747"/>
-<text x="40.0" y="342.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">0%</text>
-<path d="M48 276.5H912" stroke="#303030"/>
-<text x="40.0" y="280.5" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">25%</text>
-<path d="M48 215.0H912" stroke="#303030"/>
-<text x="40.0" y="219.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">50%</text>
-<path d="M48 153.5H912" stroke="#303030"/>
-<text x="40.0" y="157.5" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">75%</text>
-<path d="M48 92.0H912" stroke="#303030"/>
-<text x="40.0" y="96.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">100%</text>
-<path d="M59.0 338V165.1q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M72.0 338V169.4q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M85.0 338V149.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M98.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="84.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Sudoku</text>
-<text x="84.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">394 ms</text>
-<path d="M131.0 338V172.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M144.0 338V155.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M157.0 338V119.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M170.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="156.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">awib-0.4</text>
-<text x="156.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">13 ms</text>
-<path d="M203.0 338V173.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M216.0 338V152.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M229.0 338V162.8q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M242.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="228.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Mandelbrot</text>
-<text x="228.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">840 ms</text>
-<path d="M275.0 338V192.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M288.0 338V133.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M301.0 338V166.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M314.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="300.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Factor</text>
-<text x="300.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">868 ms</text>
-<path d="M347.0 338V204.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M360.0 338V197.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M373.0 338V201.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M386.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="372.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Collatz</text>
-<text x="372.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">756 ms</text>
-<path d="M419.0 338V236.4q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M432.0 338V99.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M445.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M458.0 338V101.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="444.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Life</text>
-<text x="444.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">4.4 ms</text>
-<path d="M491.0 338V277.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M504.0 338V145.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M517.0 338V145.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M530.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="516.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">SelfInt</text>
-<text x="516.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">469 ms</text>
-<path d="M563.0 338V317.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M576.0 338V234.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M589.0 338V96.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M602.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="588.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">EasyOpt</text>
-<text x="588.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">2.7 ms</text>
-<path d="M635.0 338V325.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M648.0 338V299.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M661.0 338V312.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M674.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="660.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Hanoi</text>
-<text x="660.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">5.2 ms</text>
-<path d="M707.0 338V329.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M720.0 338V327.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M733.0 338V324.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M746.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="732.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Long</text>
-<text x="732.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">20 ms</text>
-<path d="M779.0 338V330.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M792.0 338V331.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M805.0 338V327.1q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M818.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="804.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Prime8</text>
-<text x="804.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">44 ms</text>
-<path d="M851.0 338V338.0q0 -2.0 2.0 -2.0h7.0q2.0 0 2.0 2.0V338z" fill="#e76624"/>
-<path d="M864.0 338V205.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M877.0 338V167.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M890.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="876.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Counter</text>
-<text x="876.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">4.3 ms</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 730" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title>Non-JIT median wall time in milliseconds. Lower is faster.</title>
+<rect width="880" height="730" rx="10" fill="#0d1117"/>
+<text x="20" y="31" fill="#f0f3f6" font-size="20" font-weight="650" text-anchor="start">Non-JIT  /  Standard programs</text>
+<text x="860" y="31" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="end">turbofuck ea5a853   ·   Apple M5 Pro · macOS 27.3.1 · arm64</text>
+<text x="20" y="57" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">Median milliseconds, lower is faster. Each pair has its own scale. Only matching output counts.</text>
+<text x="20" y="95" fill="#f0f3f6" font-size="14" font-weight="600" text-anchor="start">Program</text>
+<rect x="218" y="85" width="12.00" height="12" rx="2" fill="#ff8748"/>
+<text x="238" y="95" fill="#f0f3f6" font-size="14" font-weight="600" text-anchor="start">turbofuck</text>
+<rect x="354" y="85" width="12.00" height="12" rx="2" fill="#919dab"/>
+<text x="374" y="95" fill="#f0f3f6" font-size="14" font-weight="600" text-anchor="start">Fastest rival</text>
+<text x="623" y="95" fill="#f0f3f6" font-size="14" font-weight="600" text-anchor="end">turbofuck</text>
+<text x="732" y="95" fill="#f0f3f6" font-size="14" font-weight="600" text-anchor="end">Rival</text>
+<text x="757" y="95" fill="#f0f3f6" font-size="14" font-weight="600" text-anchor="start">Interpreter</text>
+<path d="M20 111H860" stroke="#292f37"/>
+<text x="20" y="136" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Collatz</text>
+<rect x="218" y="121" width="172.69" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="133" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="136" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">418.26</text>
+<text x="732" y="136" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">716.91</text>
+<text x="757" y="136" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bf-cpp</text>
+<path d="M20 151H860" stroke="#292f37"/>
+<text x="20" y="176" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Counter</text>
+<rect x="218" y="161" width="1.16" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="173" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="176" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">3.60</text>
+<text x="732" y="176" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">915.60</text>
+<text x="757" y="176" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bf2run</text>
+<path d="M20 191H860" stroke="#292f37"/>
+<text x="20" y="216" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">EasyOpt</text>
+<rect x="218" y="201" width="68.85" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="213" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="216" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">2.62</text>
+<text x="732" y="216" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">11.25</text>
+<text x="757" y="216" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">tritium</text>
+<path d="M20 231H860" stroke="#292f37"/>
+<text x="20" y="256" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Factor</text>
+<rect x="218" y="241" width="139.07" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="253" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="256" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">412.95</text>
+<text x="732" y="256" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">878.96</text>
+<text x="757" y="256" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bf-cpp</text>
+<path d="M20 271H860" stroke="#292f37"/>
+<text x="20" y="296" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Hanoi</text>
+<rect x="218" y="281" width="213.30" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="293" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="296" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">5.86</text>
+<text x="732" y="296" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">8.13</text>
+<text x="757" y="296" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bffsree</text>
+<path d="M20 311H860" stroke="#292f37"/>
+<text x="20" y="336" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Life</text>
+<rect x="218" y="321" width="121.98" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="333" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="336" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">4.03</text>
+<text x="732" y="336" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">9.77</text>
+<text x="757" y="336" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">tritium</text>
+<path d="M20 351H860" stroke="#292f37"/>
+<text x="20" y="376" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Long</text>
+<rect x="218" y="361" width="123.98" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="373" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="376" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">10.87</text>
+<text x="732" y="376" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">25.96</text>
+<text x="757" y="376" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">tritium</text>
+<path d="M20 391H860" stroke="#292f37"/>
+<text x="20" y="416" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Mandelbrot</text>
+<rect x="218" y="401" width="238.80" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="413" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="416" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">241.82</text>
+<text x="732" y="416" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">299.74</text>
+<text x="757" y="416" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bffsree</text>
+<path d="M20 431H860" stroke="#292f37"/>
+<text x="20" y="456" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Prime8</text>
+<rect x="218" y="441" width="89.76" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="453" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="456" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">14.60</text>
+<text x="732" y="456" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">48.14</text>
+<text x="757" y="456" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">tritium</text>
+<path d="M20 471H860" stroke="#292f37"/>
+<text x="20" y="496" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">SelfInt</text>
+<rect x="218" y="481" width="71.39" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="493" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="496" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">308.25</text>
+<text x="732" y="496" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">1,278.06</text>
+<text x="757" y="496" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bffsree</text>
+<path d="M20 511H860" stroke="#292f37"/>
+<text x="20" y="536" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">Sudoku</text>
+<rect x="218" y="521" width="201.40" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="533" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="536" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">247.82</text>
+<text x="732" y="536" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">364.23</text>
+<text x="757" y="536" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bf-cpp</text>
+<path d="M20 551H860" stroke="#292f37"/>
+<text x="20" y="576" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">awib-0.4</text>
+<rect x="218" y="561" width="261.65" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="573" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="576" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">10.19</text>
+<text x="732" y="576" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">11.53</text>
+<text x="757" y="576" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bf2run</text>
+<path d="M20 591H860" stroke="#292f37"/>
+<text x="20" y="616" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">go2bf binary tree</text>
+<rect x="218" y="601" width="142.65" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="613" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="616" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">466.86</text>
+<text x="732" y="616" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">968.71</text>
+<text x="757" y="616" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bffsree</text>
+<path d="M20 631H860" stroke="#292f37"/>
+<text x="20" y="656" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">go2bf Fibonacci</text>
+<rect x="218" y="641" width="120.90" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="653" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="656" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">734.52</text>
+<text x="732" y="656" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">1,798.40</text>
+<text x="757" y="656" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bffsree</text>
+<path d="M20 671H860" stroke="#292f37"/>
+<text x="20" y="696" fill="#f0f3f6" font-size="14" font-weight="500" text-anchor="start">go2bf Mandelbrot</text>
+<rect x="218" y="681" width="193.11" height="8" rx="2" fill="#ff8748"/>
+<rect x="218" y="693" width="296.00" height="8" rx="2" fill="#919dab"/>
+<text x="623" y="696" fill="#f0f3f6" font-size="14" font-weight="700" text-anchor="end">2,107.27</text>
+<text x="732" y="696" fill="#f0f3f6" font-size="14" font-weight="400" text-anchor="end">3,230.11</text>
+<text x="757" y="696" fill="#b0bac5" font-size="14" font-weight="400" text-anchor="start">bffsree</text>
 </svg>

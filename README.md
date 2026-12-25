@@ -3,10 +3,9 @@
 [![CI](https://github.com/dsretenovic/turbofuck/actions/workflows/playbook.yml/badge.svg)](https://github.com/dsretenovic/turbofuck/actions/workflows/playbook.yml)
 [![Latest release](https://img.shields.io/github/v/release/dsretenovic/turbofuck)](https://github.com/dsretenovic/turbofuck/releases/latest)
 
-The fastest Brainfuck interpreter, written in Rust.
----------------------------------------------------
+`turbofuck` is a Brainfuck interpreter written in Rust. It runs programs in your terminal on macOS, Linux and Windows. See [how it compares](#performance).
 
-`turbofuck` runs Brainfuck programs in your terminal, on macOS, Linux and Windows. See [how it compares](#performance) with other interpreters.
+Our [goal](tests/benchmarks/README.md#goals) is to be the fastest interpreter on every benchmark, both with and without a JIT.
 
 ## Install
 
@@ -68,20 +67,27 @@ The exit status is 0 when the program reaches its end, 1 when it can't be read o
 
 ## Performance
 
-`turbofuck` gets through all the common Brainfuck benchmarks, like Mandelbrot, Collatz, Counter, Factor and Sudoku, in **3.4 seconds** total. The next fastest interpreter takes 6.1 seconds, and a naive one written in C takes 64.5.
+<!-- benchmark:begin -->
+
+Among 13 non-JIT interpreters, turbofuck [`ea5a853`](https://github.com/dsretenovic/turbofuck/commit/ea5a8533dca0a02129aea20b63417ac0fd7a4b64) was fastest on **15 of 15 standard programs**. The medians add up to **4.99 seconds**.
+
+Apple M5 Pro · macOS 27.3.1 · arm64 · 2026-12-25 · 3 timed runs per program after one warm-up
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dsretenovic/turbofuck/main/tests/benchmarks/chart-dark.svg">
-  <img alt="Bar chart of the time per benchmark for turbofuck, bropt, brust and bfrs. turbofuck has the shortest bar on all 12 programs." src="https://raw.githubusercontent.com/dsretenovic/turbofuck/main/tests/benchmarks/chart-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="tests/benchmarks/chart-dark.svg">
+  <img alt="Non-JIT median times for turbofuck ea5a853 and the fastest rival on each program. turbofuck led on 15 of 15." src="tests/benchmarks/chart-light.svg">
 </picture>
 
-These times are from an Apple M5 Pro. The [full benchmarks](https://github.com/dsretenovic/turbofuck/tree/main/tests/benchmarks) have every program, every interpreter and the steps to run them yourself.
+<!-- benchmark:end -->
+
+[Goals and progress](tests/benchmarks/README.md#goals) · [Programs and inputs](tests/benchmarks/PROGRAMS.md) · [Results and method](tests/benchmarks/README.md#standard-results) · [Release history](tests/benchmarks/README.md#history)
 
 ## Development
 
 ```sh
 cargo run --release --locked -- program.bf
 cargo test
+python3 -B tests/benchmarks/test_run.py
 ```
 
 ## License
