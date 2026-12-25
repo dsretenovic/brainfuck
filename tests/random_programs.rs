@@ -83,11 +83,17 @@ fn run_plainly(
 fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) -> Option<Ending> {
     let expected = run_plainly(source, input, settings, patience)?;
     // Work the loops out before the first step, and bit by bit on the way.
+    let at_once = Patience {
+        steps: 0,
+        times: 0,
+        extra: 0,
+    };
     let on_the_way = Patience {
         steps: 1 + ((7 * source.len() + input.len()) % 61) as u32,
         times: (source.len() % 3) as u32,
+        extra: 0,
     };
-    for patience in [Patience { steps: 0, times: 0 }, on_the_way] {
+    for patience in [at_once, on_the_way] {
         let mut program = Program::parse(source).unwrap();
         program.patience = patience;
         let mut output = Vec::new();

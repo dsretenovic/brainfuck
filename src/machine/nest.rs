@@ -1069,46 +1069,83 @@ macro_rules! goes_on {
 
 macro_rules! routines {
     ($([$($item:tt)*])*) => {
-        fn routine<C: Cell>(wanted: u128) -> Option<Routine<C>> {
-            $({
-                const SHAPE: u128 = shape(name!($($item)*));
-                if wanted == SHAPE {
-                    #[allow(unused_assignments, unused_mut, unused_variables)]
-                    unsafe fn run<C: Cell>(
-                        nest: &Nest,
-                        all: &[Routines<C>],
-                        cells: *mut C,
-                        len: usize,
-                        pointer: usize,
-                        shared: &mut Shared<C>,
-                    ) -> usize {
-                        let carried = [0; CARRIED];
-                        let mut r = Runner { items: &nest.items, all, cells, len, pointer, shared, carried, began: 0, ways: [(0, 0); 2], way: (LEFT, 0) };
-                        unsafe {
-                            if !r.fits(nest.window) {
-                                return LEFT;
-                            }
+        const COUNT: usize = [$(name!($($item)*)),*].len();
+        const ORDER: [usize; COUNT] = order(&[$(shape(name!($($item)*))),*]);
+        /// The shapes with a routine of their own, from the lowest number on.
+        static SHAPES: [u128; COUNT] = sort([$(shape(name!($($item)*))),*]);
+
+        impl<C: Cell> Routines<C> {
+            /// The routines for `SHAPES`.
+            const ALL: &[Routine<C>; COUNT] = &sort([$({
+                #[allow(unused_assignments, unused_mut, unused_variables)]
+                unsafe fn run<C: Cell>(
+                    nest: &Nest,
+                    all: &[Routines<C>],
+                    cells: *mut C,
+                    len: usize,
+                    pointer: usize,
+                    shared: &mut Shared<C>,
+                ) -> usize {
+                    let carried = [0; CARRIED];
+                    let mut r = Runner { items: &nest.items, all, cells, len, pointer, shared, carried, began: 0, ways: [(0, 0); 2], way: (LEFT, 0) };
+                    unsafe {
+                        if !r.fits(nest.window) {
+                            return LEFT;
+                        }
+                        let mut i = 0;
+                        before!(r i; $($item)*);
+                        loop {
                             let mut i = 0;
-                            before!(r i; $($item)*);
-                            loop {
+                            work!(r i; $($item)*);
+                            r.pointer = r.pointer.wrapping_add_signed(nest.shift as isize);
+                            let done = !goes_on!(r; $($item)*);
+                            if done || !r.fits(nest.window) {
                                 let mut i = 0;
-                                work!(r i; $($item)*);
-                                r.pointer = r.pointer.wrapping_add_signed(nest.shift as isize);
-                                let done = !goes_on!(r; $($item)*);
-                                if done || !r.fits(nest.window) {
-                                    let mut i = 0;
-                                    after!(r i; $($item)*);
-                                    return if done { r.pointer } else { LEFT };
-                                }
+                                after!(r i; $($item)*);
+                                return if done { r.pointer } else { LEFT };
                             }
                         }
                     }
-                    return Some(run::<C>);
                 }
-            })*
-            None
+                run::<C> as Routine<C>
+            }),*]);
         }
     };
+}
+
+/// Where each shape is in the list below, from the lowest number on.
+const fn order(shapes: &[u128; COUNT]) -> [usize; COUNT] {
+    let mut order = [0; COUNT];
+    let mut count = 0;
+    while count < COUNT {
+        let mut at = count;
+        while at > 0 && shapes[order[at - 1]] > shapes[count] {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        assert!(
+            at == 0 || shapes[order[at - 1]] < shapes[count],
+            "a shape is there twice"
+        );
+        order[at] = count;
+        count += 1;
+    }
+    order
+}
+
+const fn sort<T: Copy>(unsorted: [T; COUNT]) -> [T; COUNT] {
+    let mut sorted = unsorted;
+    let mut i = 0;
+    while i < COUNT {
+        sorted[i] = unsorted[ORDER[i]];
+        i += 1;
+    }
+    sorted
+}
+
+fn routine<C: Cell>(shape: u128) -> Option<Routine<C>> {
+    let at = SHAPES.binary_search(&shape).ok()?;
+    Some(Routines::ALL[at])
 }
 
 routines! {

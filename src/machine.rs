@@ -617,7 +617,7 @@ impl<C: Cell> LoopCache<C> {
 }
 
 /// A cell's value: an unsigned number that wraps around.
-trait Cell: Copy + Default + PartialEq + From<u8> {
+trait Cell: Copy + Default + PartialEq + From<u8> + 'static {
     fn plus(self, amount: u32) -> Self;
     fn times(self, factor: u32) -> u32;
     fn low_byte(self) -> u8;

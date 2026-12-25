@@ -229,6 +229,9 @@ pub struct Patience {
     /// How many steps to run for each one there is to work out. It takes about
     /// as long to work a step out as to run it this many times.
     pub times: u32,
+    /// How many more steps to count than there are. Working out even the
+    /// smallest loop takes a while, because that code has to be loaded first.
+    pub extra: u32,
 }
 
 impl Default for Patience {
@@ -236,13 +239,10 @@ impl Default for Patience {
         Self {
             steps: 1024,
             times: 32,
+            extra: 512,
         }
     }
 }
-
-/// How many steps' worth of time it takes to work out even the smallest loop:
-/// that code has to be loaded first.
-const FIRST: u64 = 512;
 
 /// An outermost loop without input or output. It's worked out together with
 /// all loops in it.
@@ -527,10 +527,16 @@ impl<'a> Program<'a> {
     /// this one now. Then it may be worth it to work out the loops around it,
     /// or even everything. Returns whether nothing is left to work out.
     pub(crate) fn has_run(&mut self, step: usize) -> bool {
-        let Patience { steps, times } = self.patience;
-        let worth = |ran: u64, length: usize| ran >= (length as u64 + FIRST) * u64::from(times);
+        let Patience {
+            steps,
+            times,
+            extra,
+        } = self.patience;
+        let worth =
+            |ran: u64, length: usize| ran >= (length as u64 + u64::from(extra)) * u64::from(times);
         self.ran += u64::from(steps);
-        if worth(self.ran, self.steps.len()) {
+        // Much of a program may never run, so all of it has to wait twice as long.
+        if worth(self.ran / 2, self.steps.len()) {
             self.work_out();
         } else if let Some(last) = self
             .regions
