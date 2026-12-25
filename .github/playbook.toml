@@ -22,4 +22,4 @@ all = ["{bin} tests/fixtures/2020-post.bf | cmp - tests/fixtures/2020-post.stdou
 windows = ["! grep -qi vcruntime140 {bin}"]
 
 [release.homebrew]
-desc = "Brainfuck interpreter in Rust, fastest of seven on all 12 benchmarks"
+desc = "Fastest Brainfuck interpreter, written in Rust"
