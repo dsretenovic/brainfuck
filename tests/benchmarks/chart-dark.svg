@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" role="img" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
-<title>Time per benchmark. turbofuck has the shortest bar in every group.</title>
+<title>Time per benchmark for turbofuck, tritium, bropt and brust.</title>
 <text x="0.0" y="18.0" fill="#efefef" font-size="16" font-weight="600" text-anchor="start">Time per benchmark, lower is better</text>
-<text x="0.0" y="39.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">turbofuck and the next three fastest Rust interpreters. Each group is scaled to its slowest, and the time under each name is turbofuck’s.</text>
+<text x="0.0" y="39.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">turbofuck and the next three fastest interpreters. Each group is scaled to its slowest, and the time under each name is turbofuck’s.</text>
 <rect x="0" y="55" width="11" height="11" rx="2" fill="#e76624"/>
 <text x="17.0" y="65.0" fill="#efefef" font-size="13" font-weight="600" text-anchor="start">turbofuck</text>
 <rect x="109" y="55" width="11" height="11" rx="2" fill="#c4c4c4"/>
-<text x="126.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">bropt</text>
-<rect x="186" y="55" width="11" height="11" rx="2" fill="#929292"/>
-<text x="203.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">brust</text>
-<rect x="263" y="55" width="11" height="11" rx="2" fill="#636363"/>
-<text x="280.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">bfrs</text>
+<text x="126.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">tritium</text>
+<rect x="202" y="55" width="11" height="11" rx="2" fill="#929292"/>
+<text x="219.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">bropt</text>
+<rect x="279" y="55" width="11" height="11" rx="2" fill="#636363"/>
+<text x="296.0" y="65.0" fill="#9c9c9c" font-size="13" font-weight="400" text-anchor="start">brust</text>
 <path d="M48 338.0H912" stroke="#474747"/>
 <text x="40.0" y="342.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">0%</text>
 <path d="M48 276.5H912" stroke="#303030"/>
@@ -20,76 +20,76 @@
 <text x="40.0" y="157.5" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">75%</text>
 <path d="M48 92.0H912" stroke="#303030"/>
 <text x="40.0" y="96.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="end">100%</text>
-<path d="M59.0 338V198.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M72.0 338V153.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M85.0 338V136.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<path d="M59.0 338V165.1q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M72.0 338V169.4q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M85.0 338V149.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M98.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="84.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">awib-0.4</text>
-<text x="84.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">13 ms</text>
-<path d="M131.0 338V216.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M144.0 338V209.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M157.0 338V161.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<text x="84.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Sudoku</text>
+<text x="84.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">394 ms</text>
+<path d="M131.0 338V172.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M144.0 338V155.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M157.0 338V119.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M170.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="156.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Mandelbrot</text>
-<text x="156.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">847 ms</text>
-<path d="M203.0 338V240.4q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M216.0 338V234.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M229.0 338V150.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<text x="156.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">awib-0.4</text>
+<text x="156.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">13 ms</text>
+<path d="M203.0 338V173.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M216.0 338V152.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M229.0 338V162.8q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M242.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="228.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Collatz</text>
-<text x="228.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">736 ms</text>
-<path d="M275.0 338V240.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M288.0 338V223.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M301.0 338V176.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<text x="228.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Mandelbrot</text>
+<text x="228.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">840 ms</text>
+<path d="M275.0 338V192.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M288.0 338V133.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M301.0 338V166.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M314.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
 <text x="300.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Factor</text>
-<text x="300.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">880 ms</text>
-<path d="M347.0 338V251.4q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M360.0 338V242.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M373.0 338V214.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<text x="300.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">868 ms</text>
+<path d="M347.0 338V204.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M360.0 338V197.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M373.0 338V201.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M386.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="372.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Sudoku</text>
-<text x="372.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">381 ms</text>
-<path d="M419.0 338V277.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M432.0 338V145.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<text x="372.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Collatz</text>
+<text x="372.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">756 ms</text>
+<path d="M419.0 338V236.4q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M432.0 338V99.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
 <path d="M445.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
-<path d="M458.0 338V118.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="444.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">SelfInt</text>
-<text x="444.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">469 ms</text>
-<path d="M491.0 338V285.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M504.0 338V208.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M517.0 338V219.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<path d="M458.0 338V101.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
+<text x="444.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Life</text>
+<text x="444.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">4.4 ms</text>
+<path d="M491.0 338V277.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M504.0 338V145.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M517.0 338V145.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M530.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="516.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Life</text>
-<text x="516.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">4.6 ms</text>
-<path d="M563.0 338V327.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M576.0 338V187.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M589.0 338V195.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<text x="516.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">SelfInt</text>
+<text x="516.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">469 ms</text>
+<path d="M563.0 338V317.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M576.0 338V234.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M589.0 338V96.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M602.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
 <text x="588.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">EasyOpt</text>
 <text x="588.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">2.7 ms</text>
-<path d="M635.0 338V332.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M648.0 338V329.4q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M661.0 338V135.6q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<path d="M635.0 338V325.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M648.0 338V299.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M661.0 338V312.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M674.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="660.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Prime8</text>
-<text x="660.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">44 ms</text>
-<path d="M707.0 338V332.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M720.0 338V325.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M733.0 338V209.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<text x="660.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Hanoi</text>
+<text x="660.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">5.2 ms</text>
+<path d="M707.0 338V329.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M720.0 338V327.9q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M733.0 338V324.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M746.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="732.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Hanoi</text>
-<text x="732.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">5.1 ms</text>
-<path d="M779.0 338V334.1q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
-<path d="M792.0 338V330.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M805.0 338V193.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<text x="732.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Long</text>
+<text x="732.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">20 ms</text>
+<path d="M779.0 338V330.2q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#e76624"/>
+<path d="M792.0 338V331.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M805.0 338V327.1q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M818.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
-<text x="804.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Long</text>
-<text x="804.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">21 ms</text>
+<text x="804.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Prime8</text>
+<text x="804.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">44 ms</text>
 <path d="M851.0 338V338.0q0 -2.0 2.0 -2.0h7.0q2.0 0 2.0 2.0V338z" fill="#e76624"/>
-<path d="M864.0 338V187.7q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
-<path d="M877.0 338V114.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
+<path d="M864.0 338V205.5q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#c4c4c4"/>
+<path d="M877.0 338V167.3q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#929292"/>
 <path d="M890.0 338V95.0q0 -3.0 3.0 -3.0h5.0q3.0 0 3.0 3.0V338z" fill="#636363"/>
 <text x="876.0" y="358.0" fill="#efefef" font-size="12" font-weight="400" text-anchor="middle">Counter</text>
-<text x="876.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">4.8 ms</text>
+<text x="876.0" y="375.0" fill="#9c9c9c" font-size="12" font-weight="400" text-anchor="middle">4.3 ms</text>
 </svg>

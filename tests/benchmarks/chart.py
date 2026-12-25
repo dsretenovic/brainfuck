@@ -5,7 +5,7 @@ import statistics
 from pathlib import Path
 
 HERE = Path(__file__).parent
-SHOWN = ["turbofuck", "bropt", "brust", "bfrs"]  # turbofuck and the three with the lowest totals after it.
+SHOWN = ["turbofuck", "tritium", "bropt", "brust"]  # turbofuck and the three with the lowest totals after it.
 THEMES = {
     "light": {
         "bars": ["#f47230", "#525252", "#868686", "#b6b6b6"],
@@ -57,11 +57,11 @@ def draw(times, theme):
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
         'font-family="system-ui, -apple-system, \'Segoe UI\', sans-serif">',
-        "<title>Time per benchmark. turbofuck has the shortest bar in every group.</title>",
+        "<title>Time per benchmark for turbofuck, tritium, bropt and brust.</title>",
         text(0, 18, "Time per benchmark, lower is better", "ink", 16, weight=600),
         text(
             0, 39,
-            "turbofuck and the next three fastest Rust interpreters. Each group is scaled to its slowest, "
+            "turbofuck and the next three fastest interpreters. Each group is scaled to its slowest, "
             "and the time under each name is turbofuck’s.",
             size=13,
         ),
