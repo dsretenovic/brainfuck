@@ -124,7 +124,7 @@ fn execute<C: Cell>(
             return Ok(());
         }
         memory = shared.memory;
-        if program.has_run(place.step) {
+        if program.has_run(place.last) {
             limit = 0;
         }
     }
@@ -139,6 +139,7 @@ fn steps_taken<C: Cell>(program: &Program, nest: &Nest, cells: &[C], pointer: us
         step: nest.start + 1,
         left: LIMIT,
         until: nest.end + 1,
+        last: 0,
     };
     let taken = experiment(program, cells, place, &mut LoopCache::default());
     taken.map_or(LIMIT, |place| LIMIT - place.left)
@@ -177,6 +178,8 @@ struct Place {
     left: u32,
     /// The step to stop at.
     until: usize,
+    /// The step that took the last of `left`.
+    last: usize,
 }
 
 impl Default for Place {
@@ -186,6 +189,7 @@ impl Default for Place {
             step: 0,
             left: u32::MAX,
             until: usize::MAX,
+            last: 0,
         }
     }
 }
@@ -236,17 +240,20 @@ impl<C: Cell> Run<'_, '_, '_, C> {
         };
         let mut step = program.steps.get(next);
         // Where the steps it can take would end if there were no jumps. Each jump
-        // moves that along, so all other steps get by without counting.
+        // moves that along, so all other steps get by without counting. A jump is
+        // also where it stops then.
         let mut goal = next as isize + place.left as isize;
         macro_rules! jump {
             ($to:expr) => {{
                 let to: usize = $to;
                 if MODE == SOME {
-                    goal += to as isize - (next + 1) as isize;
-                    if goal <= to as isize {
+                    let after = (next + 1) as isize;
+                    if goal <= after {
+                        place.last = (goal - 1) as usize;
                         next = to;
                         break;
                     }
+                    goal += to as isize - after;
                 }
                 next = to;
                 step = program.steps.get(next);

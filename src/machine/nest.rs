@@ -54,8 +54,8 @@ pub(super) struct Routines<C> {
     plain: Changing<Routine<C>>,
     /// The first of the cells to remember.
     left: Changing<i32>,
-    /// How often the loop ran, how much work that was, and how often it was
-    /// remembered.
+    /// How often the loop ran, how much work that was, and how often a shortcut
+    /// saved it.
     runs: Changing<u32>,
     work: Changing<u32>,
     hits: Changing<u32>,
@@ -150,7 +150,7 @@ impl<C: Cell> Routines<C> {
         };
         let left = nest.local().filter(|_| fits && cells >= LOCAL_CELLS);
         let routine = if left.is_some() {
-            remember
+            watch
         } else if fits && nest.retraces() {
             retrace
         } else if fits && nest.counted().is_some() {
@@ -161,6 +161,30 @@ impl<C: Cell> Routines<C> {
         self.routine.set(routine);
         self.plain.set(plain);
         self.left.set(left.unwrap_or(0));
+    }
+
+    /// Looks at how much work the first runs are, and lets a better routine take
+    /// over if it's enough. Returns whether that happened.
+    ///
+    /// The first runs may have less to do than those that follow, so there's a
+    /// second look before the plain routine is the last word.
+    fn judge(&self, better: Routine<C>, worth: u32, work: impl FnOnce() -> u32) -> bool {
+        let runs = self.runs.get();
+        self.runs.set(runs + 1);
+        if runs % REVIEW < TRIALS {
+            self.work.set(self.work.get().saturating_add(work()));
+        }
+        if runs % REVIEW != TRIALS - 1 {
+            return false;
+        }
+        let worth = self.work.replace(0) >= TRIALS * worth;
+        if worth {
+            self.runs.set(0);
+            self.routine.set(better);
+        } else if runs > REVIEW {
+            self.routine.set(self.plain.get());
+        }
+        worth
     }
 
     /// Runs the loop until its cell is 0, starting with a cell that isn't.
@@ -189,12 +213,37 @@ impl<C: Cell> Routines<C> {
     }
 }
 
-/// How many runs to look at before deciding whether a loop is worth
-/// remembering, and how many steps they have to take on average.
+/// How many runs to look at before choosing a routine, and after how many to
+/// look again.
 const TRIALS: u32 = 16;
-const WORTH: u32 = 32;
-/// How often to check that enough runs are remembered.
 const REVIEW: u32 = 1024;
+/// How many steps or rounds a run has to take on average to be worth it.
+const REMEMBER: u32 = 16;
+const LOOK_UP: u32 = 2;
+
+/// Finds out whether a loop that stays within a few cells is worth remembering.
+unsafe fn watch<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe {
+        let this = all.get_unchecked(nest.id);
+        let first = pointer.wrapping_add_signed(this.left.get() as isize);
+        if first <= len - LOCAL_CELLS {
+            let before = &*cells.add(first).cast::<Cells<C>>();
+            let steps = || super::steps_taken(shared.program, nest, before, pointer - first);
+            if this.judge(remember, REMEMBER, steps) && shared.memory.is_empty() {
+                let nothing = [C::default(); LOCAL_CELLS];
+                shared.memory = vec![(0, nothing, nothing); 1 << MEMORY_BITS];
+            }
+        }
+        (this.plain.get())(nest, all, cells, len, pointer, shared)
+    }
+}
 
 /// Runs a loop that stays within a few cells, unless it has already run with
 /// the same values in them.
@@ -216,26 +265,10 @@ unsafe fn remember<C: Cell>(
         let before = *block;
         let runs = this.runs.get() + 1;
         this.runs.set(runs);
-        if runs <= TRIALS || runs == REVIEW {
-            if runs <= TRIALS {
-                let work = super::steps_taken(shared.program, nest, &before, pointer - first);
-                this.work.set(this.work.get() + work);
-            }
-            let dull = runs == TRIALS && this.work.get() < TRIALS * WORTH;
-            let forgetful = runs == REVIEW && this.hits.get() < REVIEW / 2;
-            if dull || forgetful {
+        if runs == REVIEW {
+            this.runs.set(0);
+            if this.hits.replace(0) < REVIEW / 2 {
                 this.routine.set(this.plain.get());
-            }
-            if dull || forgetful || runs < TRIALS {
-                return (this.plain.get())(nest, all, cells, len, pointer, shared);
-            }
-            if runs == REVIEW {
-                this.runs.set(TRIALS);
-                this.hits.set(0);
-            }
-            if shared.memory.is_empty() {
-                let nothing = [C::default(); LOCAL_CELLS];
-                shared.memory = vec![(0, nothing, nothing); 1 << MEMORY_BITS];
             }
         }
         // Low bytes are enough to choose an entry. All of every cell, and the
@@ -349,16 +382,7 @@ unsafe fn count_down<C: Cell>(
     unsafe {
         let this = all.get_unchecked(nest.id);
         let rounds = (*cells.add(pointer)).times(1);
-        let runs = this.runs.get() + 1;
-        this.runs.set(runs);
-        this.work.set(this.work.get().saturating_add(rounds));
-        if runs == TRIALS {
-            this.routine.set(if this.work.get() < 2 * TRIALS {
-                this.plain.get()
-            } else {
-                look_up
-            });
-        }
+        this.judge(look_up, LOOK_UP, || rounds);
         (this.plain.get())(nest, all, cells, len, pointer, shared)
     }
 }

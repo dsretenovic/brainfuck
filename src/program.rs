@@ -272,11 +272,9 @@ pub struct Program<'a> {
     pub(crate) blocks: Vec<Block>,
     pub patience: Patience,
     regions: Vec<Region>,
-    /// How many regions aren't worked out yet, and whether the rest is.
-    waiting: usize,
-    rest_worked_out: bool,
     /// How many steps ran.
     ran: u64,
+    worked_out: bool,
 }
 
 /// Where each step starts in the source, if somebody wants to know.
@@ -352,7 +350,6 @@ impl<'a> Program<'a> {
             bracket: '[',
             offset,
         }));
-        program.waiting = program.regions.len();
         if unmatched.is_empty() {
             Ok(program)
         } else {
@@ -544,9 +541,9 @@ impl<'a> Program<'a> {
         });
     }
 
-    /// Notes that the program ran as many steps as [`Patience`] says and is at
-    /// this one now. Then it may be worth it to work out the loops around it,
-    /// or everything it has used. Returns whether nothing is left to work out.
+    /// Notes that the program ran as many steps as [`Patience`] says, and this
+    /// one was the last. Then it may be worth it to work out the loops around it,
+    /// or even everything. Returns whether nothing is left to work out.
     pub(crate) fn has_run(&mut self, step: usize) -> bool {
         let Patience {
             steps,
@@ -556,50 +553,38 @@ impl<'a> Program<'a> {
         let worth =
             |ran: u64, length: usize| ran >= (length as u64 + u64::from(extra)) * u64::from(times);
         self.ran += u64::from(steps);
-        if let Some(last) = self
+        // Much of a program may never run, so all of it has to wait twice as long.
+        if worth(self.ran / 2, self.steps.len()) {
+            self.work_out();
+        } else if let Some(last) = self
             .regions
             .partition_point(|region| region.start <= step)
             .checked_sub(1)
-            && let region = &mut self.regions[last]
-            && step <= region.end
         {
+            let region = &mut self.regions[last];
             region.ran += u64::from(steps);
-            if !region.worked_out && worth(region.ran, region.end - region.start) {
+            let length = region.end - region.start;
+            if step <= region.end && !region.worked_out && worth(region.ran, length) {
                 self.work_out_region(last);
             }
         }
-        // The rest is worked out together, so it has to wait twice as long. Much
-        // of a program may never run, and that part goes on waiting.
-        if !self.rest_worked_out && worth(self.ran / 2, self.steps.len()) {
-            self.work_out_regions(|region| region.ran > 0);
-            self.work_out_rest();
-        }
-        self.rest_worked_out && self.waiting == 0
+        self.worked_out
     }
 
     /// Works out all loops. The original steps stay in place, so an optimized
     /// loop can fall through to its body if its assumptions fail, and a program
     /// that's already running can go on from any step.
     pub fn work_out(&mut self) {
-        self.work_out_regions(|_| true);
-        self.work_out_rest();
-    }
-
-    fn work_out_regions(&mut self, wanted: impl Fn(&Region) -> bool) {
+        if self.worked_out {
+            return;
+        }
+        self.worked_out = true;
         for index in 0..self.regions.len() {
-            let region = &self.regions[index];
-            if !region.worked_out && wanted(region) {
+            if !self.regions[index].worked_out {
                 self.work_out_region(index);
             }
         }
-    }
-
-    /// Works out what no region covers: loops with I/O and the steps outside of
-    /// loops.
-    fn work_out_rest(&mut self) {
-        if std::mem::replace(&mut self.rest_worked_out, true) {
-            return;
-        }
+        // What's left are loops with I/O and the steps outside of loops.
         let known = self.nests.len();
         let regions = std::mem::take(&mut self.regions);
         let mut starts = Starts::new(0..self.steps.len());
@@ -629,7 +614,6 @@ impl<'a> Program<'a> {
 
     /// Works out a loop without I/O and all loops in it.
     fn work_out_region(&mut self, region: usize) {
-        self.waiting -= 1;
         let region = &mut self.regions[region];
         region.worked_out = true;
         let Region {

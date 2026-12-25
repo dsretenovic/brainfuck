@@ -24,8 +24,9 @@ const ITIMER_VIRTUAL: c_int = 1;
 const SIGVTALRM: c_int = 26;
 
 /// How long a block waits: no time between repetitions, because there are none,
-/// and then 0 seconds and this many microseconds.
-const WAIT: [i64; 4] = [0, 0, 0, 10_000];
+/// and then 0 seconds and this many microseconds. A Mac only looks at the timer
+/// every 10 milliseconds, so it can take twice as long.
+const WAIT: [i64; 4] = [0, 0, 0, 5000];
 
 const SIZE: usize = 8192;
 
@@ -92,27 +93,32 @@ fn start() -> bool {
     }
 }
 
-/// Writes what has waited for too long. The system calls this in the middle of
-/// anything the program does, so it can't use much of the standard library.
+/// Writes what has waited for too long, until nothing new comes. The system
+/// calls this in the middle of anything the program does, so it can't use much
+/// of the standard library.
 extern "C" fn late(_: c_int) {
-    let done = SHARED.try_with(|block| {
+    let timed = SHARED.try_with(|block| {
         let waiting = &block.bytes[block.start..block.end];
-        if !waiting.is_empty() {
+        block.timed = !waiting.is_empty();
+        if block.timed {
             // SAFETY: these bytes are there.
             let count = unsafe { write(1, waiting.as_ptr().cast(), waiting.len()) };
-            // After an error everything stays. The program's next write meets
-            // the same error and can deal with it.
-            block.start += usize::try_from(count).unwrap_or(0);
+            match usize::try_from(count) {
+                Ok(count) => block.start += count,
+                // The program's next write meets the same error and can deal
+                // with it.
+                Err(_) => block.timed = false,
+            }
         }
-        block.timed = block.start < block.end;
-        !block.timed
+        block.timed
     });
-    if done != Some(true) {
+    if timed != Some(false) {
         start();
     }
 }
 
-/// Writes the first lines one by one and later ones in blocks.
+/// Writes the first lines one by one. Later ones go out in blocks if they come
+/// quickly one after the other.
 pub(super) struct Blocks {
     output: Standard,
     /// How many more lines go out one by one.
@@ -149,6 +155,12 @@ impl Write for Blocks {
             return self.output.write(bytes);
         }
         SHARED.with(|block| {
+            // Nothing has come for a while, so there's no reason to wait for more.
+            if !block.timed {
+                self.write_out(block)?;
+                block.timed = start();
+                return self.output.write(bytes);
+            }
             if bytes.len() > SIZE - block.end {
                 self.write_out(block)?;
             }
@@ -158,12 +170,6 @@ impl Write for Blocks {
             let end = block.end + bytes.len();
             block.bytes[block.end..end].copy_from_slice(bytes);
             block.end = end;
-            if !block.timed {
-                block.timed = start();
-                if !block.timed {
-                    self.write_out(block)?;
-                }
-            }
             Ok(bytes.len())
         })
     }

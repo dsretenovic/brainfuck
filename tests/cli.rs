@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{command, turbofuck};
 
@@ -246,22 +246,34 @@ fn every_byte_passes_through_pipes_unchanged() {
 
 #[test]
 fn a_reader_that_has_seen_enough_ends_the_program_quietly() {
-    let mut child = command(&["tests/fixtures/endless.bf"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = [0; 2];
-    let mut stdout = child.stdout.take().unwrap();
-    stdout.read_exact(&mut line).unwrap();
-    assert_eq!(&line, b"y\n");
-    drop(stdout);
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success() && output.stderr.is_empty(),
-        "{output:?}"
-    );
+    // One program prints as much as it can, the other computes for a while
+    // before each line.
+    let slow = folder("a_reader_that_has_seen_enough").join("slow.bf");
+    let (feed, letter) = ("+".repeat(10), "+".repeat(121));
+    // It changes a cell on its way and changes it back, 65,535 times.
+    let work = "-[>[>]<+[<]>[>]<-[<]>-]";
+    let line = format!("[.<.<<<<<{work}>>>>>>]");
+    fs::write(&slow, format!(">>+>+>+>>{feed}>{letter}{line}")).unwrap();
+    for program in ["tests/fixtures/endless.bf", slow.to_str().unwrap()] {
+        let mut child = command(&["--cell-bits", "16", program])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = [0; 10];
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut lines).unwrap();
+        assert_eq!(&lines, b"y\ny\ny\ny\ny\n");
+        drop(stdout);
+        let left = Instant::now();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        assert!(left.elapsed() < Duration::from_secs(20), "{program}");
+    }
 }
 
 /// A copy of turbofuck outside a build folder updates with the installer. A

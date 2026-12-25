@@ -82,16 +82,18 @@ fn run_plainly(
 
 fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) -> Option<Ending> {
     let expected = run_plainly(source, input, settings, patience)?;
-    // Work the loops out before the first step, as soon as they're reached, and
-    // bit by bit on the way.
+    // Work the loops out before the first step, or on the way with a stop at
+    // every jump or now and then. With more steps that never run, the program
+    // goes on for longer with only some of its loops worked out.
+    let longer = [source, b"[-][", &b".>".repeat(30), b"]"].concat();
     let at_once = Patience {
         steps: 0,
         times: 0,
         extra: 0,
     };
-    let when_reached = Patience {
+    let every_jump = Patience {
         steps: 1,
-        times: 0,
+        times: 1,
         extra: 0,
     };
     let on_the_way = Patience {
@@ -99,7 +101,11 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
         times: (source.len() % 3) as u32,
         extra: 0,
     };
-    for patience in [at_once, when_reached, on_the_way] {
+    for (source, patience) in [
+        (source, at_once),
+        (&longer, every_jump),
+        (source, on_the_way),
+    ] {
         let mut program = Program::parse(source).unwrap();
         program.patience = patience;
         let mut output = Vec::new();

@@ -20,9 +20,10 @@ cargo fmt --all --check && cargo clippy --all-targets --all-features --locked --
   touched. The original steps stay in place for whatever a routine can't do, and
   near the ends of the tape.
 - A program starts with its plain steps. Its loops are only worked out once it has
-  spent some time in them, because that takes longer than many programs run. Those
-  it was never seen in go on waiting. `Patience` in `src/program.rs` says when, and
-  the random programs also try it at every jump.
+  spent some time in them, because that takes longer than many programs run.
+  `Patience` in `src/program.rs` says when, and the random programs also try it at
+  every jump. A loop inside another makes a difference to both, so the last step is
+  always to work out everything together.
 - `src/cli.rs` reads the options and draws the help, `src/console.rs` is the
   program's input and output, and `src/update.rs` is `turbofuck update`.
 - What a program prints goes out in blocks, and `src/console/` sees to blocks that
