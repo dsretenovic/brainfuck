@@ -239,7 +239,7 @@ fn loops_with_resets_and_transfers_on_short_tapes() {
 fn scans_stop_at_the_first_zero_on_their_stride() {
     let mut random = Random(0x7363_616e_6e69_6e67);
     for _ in 0..500 {
-        let stride = random.pick(&[1, 2]);
+        let stride = random.pick(&[1, 2, 3, 4, 7, 10]);
         let length = 12 + random.below(60);
         let (step, back) = random.pick(&[(">", "<"), ("<", ">")]);
         let step = step.repeat(stride);
@@ -259,7 +259,7 @@ fn scans_stop_at_the_first_zero_on_their_stride() {
             ..Settings::default()
         };
         assert_eq!(
-            compare(source.as_bytes(), &[], &settings, PATIENCE),
+            compare(source.as_bytes(), &[], &settings, 5_000),
             Some(Ending::Finished)
         );
     }
@@ -271,15 +271,15 @@ fn repeated_loops_match_after_thousands_of_back_jumps() {
     for _ in 0..32 {
         let settings = Settings {
             cell_size: random.pick(&[CellSize::Bits16, CellSize::Bits32]),
-            tape: NonZeroUsize::new(random.pick(&[7, 23, 24, 25, 64])).unwrap(),
+            tape: NonZeroUsize::new(random.pick(&[7, 27, 28, 29, 64])).unwrap(),
             wrap: random.pick(&[true, false]),
             ..Settings::default()
         };
         // Count down by two so the inner loop runs long enough to record.
         // Repeat from the same state, with output between runs. Some loops
         // reach beyond the recorded cells or cross a real tape boundary.
-        let amount = "+".repeat(2 * (4100 + random.below(700)));
-        let distance: usize = random.pick(&[1, 5, 23, 24, 25]);
+        let amount = "+".repeat(2 * (8200 + random.below(700)));
+        let distance: usize = random.pick(&[1, 5, 27, 28, 29]);
         // Keep the destination distinct from both loop counters.
         let size = settings.tape.get();
         let distance = if settings.wrap
@@ -292,6 +292,126 @@ fn repeated_loops_match_after_thousands_of_back_jumps() {
         let right = ">".repeat(distance);
         let left = "<".repeat(right.len());
         let source = format!("++[>{amount}[--{right}++{left}]{right}.[-]{left}<-]");
-        assert!(compare(source.as_bytes(), &[], &settings, 1_000_000).is_some());
+        assert!(compare(source.as_bytes(), &[], &settings, 2_000_000).is_some());
+    }
+}
+
+#[test]
+fn moving_loops_and_copies_preserve_the_tape_and_error_locations() {
+    let mut random = Random(0x6d6f_7669_6e67_6266);
+    let bodies = [
+        // Variants with a counter and zero, one or two independent tracks.
+        "[-[->>+<<]>>]",
+        "[->[-<<<<+>>>>]<[-<<<<+>>>>]<<<<]",
+        "[-[->>>>+<<<<]>[->>>>+<<<<]>[->>>>+<<<<]>>]",
+        // Overlapping transfers must run in order. Include non-unit factors.
+        "[-[->+<]>[->+<]>>]",
+        "[>[-]++>[->++>+++<<]<[->+<]>>]",
+        "[>[<+++>->[-]>[-]<<]<<]",
+        "[>[->+>+>+<<<]>>]",
+        "[>[-<+>>+<]>[-]<<+>+>]",
+        // Move to the next guard by scanning in either direction.
+        "[<+>[<<<<]]",
+        "[>>]+[<<]",
+        "[<]---[>]",
+        "[>>>]++[<<<]+[>>>]",
+        "[-]>[+[->>]>+<]",
+        "[>[<]>[->]<->+]",
+        "[>[->+<[->>+<<[->+<]]]>>]",
+        // Assignment, addition and conditional clearing through a copy.
+        ">[-]>[-]<<[->+>+<<]>>[-<<+>>]",
+        ">>[-]<<[->+>+<<]>>[-<<+>>]",
+        ">[-]>[-]<<[->+>+<<]>>[-<<+>>]<[->>[-]<<]",
+        "[[-]>++<]",
+        "[->>[-]<<]",
+        "[.->+<]",
+    ];
+    for body in bodies {
+        let mut compared = 0;
+        for _ in 0..300 {
+            let size = 1 + random.below(24);
+            let settings = Settings {
+                cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+                tape: NonZeroUsize::new(size).unwrap(),
+                wrap: random.pick(&[true, false]),
+                ..Settings::default()
+            };
+            // Start anywhere on the tape, including at either end. Print
+            // back towards a random edge to expose the changed cells.
+            let fill = ">,".repeat(size - 1);
+            let back = "<".repeat(random.below(size));
+            let dump = random.pick(&["<.", ">."]).repeat(size);
+            let source = format!(",{fill}{back}{body}.{dump}");
+            let input: Vec<_> = (0..size)
+                .map(|_| random.pick(&[0, 0, 0, 1, 2, 3, 4, 255]))
+                .collect();
+            compared +=
+                usize::from(compare(source.as_bytes(), &input, &settings, 10_000).is_some());
+        }
+        assert!(compared > 100, "{body} ended only {compared} times");
+    }
+}
+
+#[test]
+fn nested_byte_tests_cover_every_table_entry_and_wider_cells() {
+    let mut random = Random(0x6e65_7374_6564_6266);
+    for cell_size in [CellSize::Bits8, CellSize::Bits16, CellSize::Bits32] {
+        let settings = Settings {
+            cell_size,
+            tape: NonZeroUsize::new(8).unwrap(),
+            ..Settings::default()
+        };
+        for byte in 0..=255 {
+            let input = [byte, random.below(256) as u8];
+            // Read back both destinations, the source and the guard.
+            let source = b"+>,>,<<[>[->+<[->>+<<[->+<]]]>>>].<.<.<.<.";
+            assert_eq!(
+                compare(source, &input, &settings, 5000),
+                Some(Ending::Finished)
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_local_loops_replay_only_matching_inputs() {
+    let mut random = Random(0x6c6f_6361_6c73_6266);
+    for _ in 0..100 {
+        let settings = Settings {
+            cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+            tape: NonZeroUsize::new(random.pick(&[4, 8, 9, 16])).unwrap(),
+            ..Settings::default()
+        };
+        let mut input = vec![30];
+        for _ in 0..30 {
+            input.extend_from_slice(&[
+                1 + random.below(2) as u8,
+                random.below(3) as u8,
+                random.below(2) as u8,
+            ]);
+        }
+        let source = b",[>,>,>,<<[->[->+<]<]>>.<.<.<-]";
+        assert_eq!(
+            compare(source, &input, &settings, 10_000),
+            Some(Ending::Finished)
+        );
+    }
+}
+
+#[test]
+fn returning_scans_stop_at_the_turn_if_the_addition_wraps_to_zero() {
+    let mut random = Random(0x7265_7475_726e_6266);
+    for _ in 0..100 {
+        let settings = Settings {
+            cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+            tape: NonZeroUsize::new(64).unwrap(),
+            wrap: random.pick(&[true, false]),
+            ..Settings::default()
+        };
+        let fill = "+>".repeat(1 + random.below(48));
+        let rewind = "<".repeat(fill.len() / 2);
+        let add = "+".repeat(256);
+        let source = format!(">{fill}{rewind}[>]{add}[<].<.");
+        assert!(compare(source.as_bytes(), &[], &settings, 5000).is_some());
     }
 }

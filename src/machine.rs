@@ -3,7 +3,9 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroUsize;
 
-use crate::program::{Action, Program, Step, Sweep, Transfer};
+use crate::program::{Action, LOCAL_CELLS, Program, Step, Transfer};
+
+mod moving;
 
 /// How many bits a cell has. Its value wraps around at both ends.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -106,6 +108,11 @@ fn interpret<C: Cell, const RECORD: bool>(
     let zero = C::default();
     let mut pointer = 0;
     let mut step = program.steps.get(next);
+    let mut memo = if RECORD {
+        Memo::default()
+    } else {
+        Memo::new(program)
+    };
     // Bound speculative work even when a nested loop runs for a long time.
     let mut budget = 65_536;
     // A jump fetches its own next step instead of sharing the fetch at the end
@@ -139,7 +146,153 @@ fn interpret<C: Cell, const RECORD: bool>(
                     continue;
                 }
             }
+            Action::AddClose {
+                start,
+                amount,
+                shift,
+            } => {
+                *cell = cell.plus(amount);
+                pointer = tape
+                    .shift(pointer, shift as isize)
+                    .map_err(|e| e.stop(program.offset(next + 1)))?;
+                if tape.cells[pointer] != zero {
+                    next = start + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+                next += 1;
+            }
+            Action::SetWalk { walk, value, shift } => {
+                *cell = zero.plus(value);
+                pointer = tape
+                    .shift(pointer, shift as isize)
+                    .map_err(|e| e.stop(program.offset(next + 1)))?;
+                let walk = &program.walks[walk];
+                // Keep the speculative pass bounded even for nested scans.
+                if RECORD {
+                    return Ok(());
+                }
+                pointer = tape.walk(pointer, walk)?;
+                next = walk.end + 1;
+                step = program.steps.get(next);
+                continue;
+            }
+            Action::Copy(index) => {
+                let copy = &program.copies[index];
+                let from = pointer.wrapping_add_signed(copy.from);
+                let to = pointer.wrapping_add_signed(copy.to);
+                let temp = pointer.wrapping_add_signed(copy.temp);
+                if from < tape.cells.len()
+                    && to < tape.cells.len()
+                    && temp < tape.cells.len()
+                    && copy
+                        .clear
+                        .is_none_or(|d| pointer.wrapping_add_signed(d) < tape.cells.len())
+                {
+                    let src = tape.cells[from];
+                    tape.cells[temp] = zero;
+                    if let Some(dest) = copy.clear {
+                        tape.cells[to] = zero;
+                        if src != zero {
+                            tape.cells[pointer.wrapping_add_signed(dest)] = zero;
+                        }
+                        pointer = to;
+                    } else {
+                        tape.cells[to] = if copy.replace {
+                            src
+                        } else {
+                            tape.cells[to].plus(src.times(1))
+                        };
+                        pointer = temp;
+                    }
+                    next = copy.end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+                // The first step of a copy was a clear. Resume after it.
+                tape.cells[pointer] = zero;
+            }
+            Action::IfAdd { end, to, amount } => {
+                let dest = pointer.wrapping_add_signed(to as isize);
+                let empty = *cell == zero;
+                if empty || dest < tape.cells.len() {
+                    if !empty {
+                        tape.cells[pointer] = zero;
+                        tape.cells[dest] = tape.cells[dest].plus(amount as u32);
+                    }
+                    next = end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+            }
+            Action::IfClear { end, to } => {
+                let dest = pointer.wrapping_add_signed(to as isize);
+                let empty = *cell == zero;
+                if empty || dest < tape.cells.len() {
+                    if !empty {
+                        tape.cells[pointer] = zero;
+                        tape.cells[dest] = zero;
+                    }
+                    next = end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+            }
+            Action::Walk(index) => {
+                let walk = &program.walks[index];
+                if RECORD {
+                    return Ok(());
+                }
+                pointer = tape.walk(pointer, walk)?;
+                next = walk.end + 1;
+                step = program.steps.get(next);
+                continue;
+            }
+            Action::Lookup(index) => {
+                let table = &program.lookups[index];
+                if *cell == zero
+                    || (std::mem::size_of::<C>() == 1 && tape.lookup(&mut pointer, table))
+                {
+                    next = table.end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+            }
+            Action::Local { end, slot } => {
+                if *cell == zero || (!RECORD && memo.enter(slot as usize, pointer, &mut tape.cells))
+                {
+                    next = end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+            }
+            Action::Save { start, slot } => {
+                if *cell != zero {
+                    next = start + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+                if !RECORD {
+                    memo.leave(slot as usize, pointer, &tape.cells);
+                }
+            }
             Action::Set(value) => *cell = zero.plus(value),
+            Action::ReturnScan { turn, change } => {
+                let stride = program.steps[turn].by;
+                let at = tape
+                    .scan(pointer, stride, 0)
+                    .map_err(|e| e.stop(program.offset(turn)))?;
+                tape.cells[at] = zero.plus(change);
+                // The outward scan proved every preceding cell on this
+                // stride nonzero. The return scan may start where we did.
+                // If the addition wraps to zero it must stop at the turn.
+                if tape.cells[at] == zero {
+                    pointer = at;
+                }
+                next = turn + 2;
+                step = program.steps.get(next);
+                continue;
+            }
             Action::Scan { end, change } => {
                 let stride = program.steps[end].by;
                 pointer = tape
@@ -165,7 +318,7 @@ fn interpret<C: Cell, const RECORD: bool>(
             }
             Action::Sweep(index) => {
                 let sweep = &program.sweeps[index];
-                if tape.sweep(&mut pointer, sweep) {
+                if *cell == zero || tape.sweep(&mut pointer, sweep, &program.transfers) {
                     next = sweep.end + 1;
                     step = program.steps.get(next);
                     continue;
@@ -214,12 +367,80 @@ fn interpret<C: Cell, const RECORD: bool>(
     Ok(())
 }
 
+type Block<C> = [C; LOCAL_CELLS];
+const HASH_BITS: u32 = 12;
+
+/// Each invocation has its own table. A slot identifies a loop, so nested
+/// loops have distinct pending inputs. The tape position is irrelevant
+/// because all accesses stay in the window and the pointer comes back.
+
+#[derive(Default)]
+struct Memo<C> {
+    active: Vec<(isize, Block<C>, usize)>,
+    entries: Vec<(usize, Block<C>, Block<C>)>,
+}
+
+impl<C: Cell> Memo<C> {
+    fn new(program: &Program) -> Self {
+        Self {
+            active: program
+                .locals
+                .iter()
+                .map(|&left| (left, [C::default(); LOCAL_CELLS], 0))
+                .collect(),
+            entries: vec![
+                (0, [C::default(); LOCAL_CELLS], [C::default(); LOCAL_CELLS]);
+                if program.locals.is_empty() {
+                    0
+                } else {
+                    1 << HASH_BITS
+                }
+            ],
+        }
+    }
+
+    #[inline]
+    fn enter(&mut self, slot: usize, ptr: usize, cells: &mut [C]) -> bool {
+        let (left, before, key) = &mut self.active[slot];
+        let Some(values) = cells
+            .get_mut(ptr.wrapping_add_signed(*left)..)
+            .and_then(|c| c.first_chunk_mut::<LOCAL_CELLS>())
+        else {
+            return false;
+        };
+        // Low bytes suffice to choose a bucket. Compare every bit of
+        // every cell and the loop identity before using a saved result.
+        let bits = u64::from_le_bytes(values.map(Cell::low_byte));
+        let hash =
+            ((bits ^ slot as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HASH_BITS)) as usize;
+        let (tag, input, output) = &self.entries[hash];
+        if *tag == slot + 1 && input == values {
+            *values = *output;
+            return true;
+        }
+        *before = *values;
+        *key = hash;
+        false
+    }
+
+    #[inline]
+    fn leave(&mut self, slot: usize, ptr: usize, cells: &[C]) {
+        let (left, before, key) = self.active[slot];
+        if let Some(after) = cells
+            .get(ptr.wrapping_add_signed(left)..)
+            .and_then(|c| c.first_chunk::<LOCAL_CELLS>())
+        {
+            self.entries[key] = (slot + 1, before, *after);
+        }
+    }
+}
+
 // A loop can revisit the same handful of cells many times before it
 // touches the rest of the tape. Keep one entry, and only attempt to
 // record after a long run of jumps back to the same loop. These limits
 // affect the cost of a miss, never what the program computes.
-const WINDOW: usize = 24;
-const WARMUP: usize = 4096;
+const WINDOW: usize = 28;
+const WARMUP: usize = 8192;
 
 #[derive(Default)]
 struct LoopCache<C> {
@@ -390,12 +611,43 @@ impl<C: Cell> Tape<C> {
             return Ok(at);
         }
         if self.cells[at] != zero {
+            // Many scans end on the very next cell.
+            at = self.shift(at, stride)?;
+            if self.cells[at] == zero {
+                return Ok(at);
+            }
             match stride {
                 1 => at = self.skip::<1, 16>(at, true),
                 -1 => at = self.skip::<1, 16>(at, false),
                 2 => at = self.skip::<2, 31>(at, true),
                 -2 => at = self.skip::<2, 31>(at, false),
-                _ => {}
+                _ => {
+                    // For less common strides check the end of a group
+                    // once. All intervening moves go the same way.
+                    let step = stride as usize;
+                    let last = step.wrapping_mul(4);
+                    while at.wrapping_add(last) < self.cells.len()
+                        && stride.unsigned_abs() <= isize::MAX as usize / 4
+                    {
+                        let a = at.wrapping_add(step);
+                        let b = a.wrapping_add(step);
+                        let c = b.wrapping_add(step);
+                        let d = c.wrapping_add(step);
+                        if self.cells[a] == zero {
+                            return Ok(a);
+                        }
+                        if self.cells[b] == zero {
+                            return Ok(b);
+                        }
+                        if self.cells[c] == zero {
+                            return Ok(c);
+                        }
+                        if self.cells[d] == zero {
+                            return Ok(d);
+                        }
+                        at = d;
+                    }
+                }
             }
             while self.cells[at] != zero {
                 at = self.shift(at, stride)?;
@@ -428,40 +680,6 @@ impl<C: Cell> Tape<C> {
         at
     }
 
-    /// Stay inside the loop while the whole next pass fits. Near an
-    /// edge the original steps take over from the current position.
-    #[inline]
-    fn sweep(&mut self, pointer: &mut usize, sweep: &Sweep) -> bool {
-        let mut at = *pointer;
-        let mut pass = |moves: &[(isize, isize)]| {
-            while self.cells[at] != C::default() {
-                if at.wrapping_add_signed(sweep.left) >= self.cells.len()
-                    || at.wrapping_add_signed(sweep.right) >= self.cells.len()
-                {
-                    *pointer = at;
-                    return false;
-                }
-                if let Some((by, change)) = sweep.add {
-                    let cell = &mut self.cells[at.wrapping_add_signed(by)];
-                    *cell = cell.plus(change);
-                }
-                for &(from, to) in moves {
-                    let value = std::mem::take(&mut self.cells[at.wrapping_add_signed(from)]);
-                    let cell = &mut self.cells[at.wrapping_add_signed(to)];
-                    *cell = cell.plus(value.times(1));
-                }
-                at = at.wrapping_add_signed(sweep.stride);
-            }
-            *pointer = at;
-            true
-        };
-        match sweep.moves.as_slice() {
-            [] => pass(&[]),
-            &[one] => pass(&[one]),
-            rest => pass(rest),
-        }
-    }
-
     /// Does a whole loop at once, or says it can't because the loop goes past
     /// an end of the tape.
     #[inline]
@@ -470,6 +688,12 @@ impl<C: Cell> Tape<C> {
         if !on_tape(transfer.left) || !on_tape(transfer.right) {
             return false;
         }
+        self.apply_transfer(pointer, transfer);
+        true
+    }
+
+    #[inline]
+    fn apply_transfer(&mut self, pointer: usize, transfer: &Transfer) {
         let value = std::mem::take(&mut self.cells[pointer]);
         for &(distance, factor) in &transfer.adds {
             let cell = &mut self.cells[pointer.wrapping_add_signed(distance)];
@@ -478,7 +702,6 @@ impl<C: Cell> Tape<C> {
         for &(distance, value) in &transfer.sets {
             self.cells[pointer.wrapping_add_signed(distance)] = C::default().plus(value);
         }
-        true
     }
 }
 
@@ -522,6 +745,27 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_cache_checks_the_high_bits_and_requires_a_full_window() {
+        let program = Program::parse(b"[->[->+<]<]").unwrap();
+        let mut cache = Memo::<u32>::new(&program);
+        let mut input = [0; LOCAL_CELLS];
+        input[0] = 1;
+        input[1] = 7;
+        let mut after = [0; LOCAL_CELLS];
+        after[2] = 7;
+        assert!(!cache.enter(0, 0, &mut input));
+        cache.leave(0, 0, &after);
+
+        let mut wide = input;
+        wide[1] += 1 << 24;
+        assert!(!cache.enter(0, 0, &mut wide));
+        assert_eq!(wide[1], (1 << 24) + 7);
+        assert!(!cache.enter(0, 1, &mut input));
+        assert!(cache.enter(0, 0, &mut input));
+        assert_eq!(input, after);
+    }
 
     #[test]
     fn replay_requires_the_same_loop_and_all_the_same_cells() {
