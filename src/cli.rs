@@ -1,7 +1,8 @@
 //! Command-line parsing with clap, and help in the playbook's colors.
 //!
 //! clap parses everything, including `-h`, `--help`, `help [<command>]` and
-//! `-V`/`--version`. `--no-color` is read first so it works anywhere, even
+//! `-V`/`--version`. The one exception is a file name on its own, which needs no
+//! parsing. `--no-color` is read first so it works anywhere, even
 //! alongside help. The help is drawn from clap's definitions: the playbook
 //! copies Python 3.14 argparse's palette, which colors short and long options
 //! differently.
@@ -11,12 +12,12 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anstream::stream::{AsLockedWrite, RawStream};
 use anstream::{AutoStream, ColorChoice};
 use clap::builder::styling::{AnsiColor, Style, Styles};
-use clap::builder::{PathBufValueParser, PossibleValue, StyledStr, TypedValueParser};
+use clap::builder::{PossibleValue, StyledStr};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
@@ -176,26 +177,15 @@ pub fn help() -> StyledStr {
     command().render_help()
 }
 
-/// The command line that starts most programs: only a file. Setting up all of
-/// [`Arguments`] takes longer than many programs run, so this comes first. It
-/// turns down anything else, the names of commands included.
-fn only_a_file(argument: &OsString) -> Option<PathBuf> {
-    let file = PathBufValueParser::new().try_map(|file| {
-        if COMMANDS.iter().any(|&command| file == Path::new(command)) {
-            Err("a command")
-        } else {
-            Ok(file)
-        }
-    });
-    Command::new("turbofuck")
-        .no_binary_name(true)
-        .disable_help_flag(true)
-        .disable_help_subcommand(true)
-        .disable_version_flag(true)
-        .arg(Arg::new("file").value_parser(file))
-        .try_get_matches_from([argument])
-        .ok()?
-        .remove_one("file")
+/// The file, if that's all there is on the command line. Most programs start
+/// that way, and clap would take a noticeable part of a short run.
+///
+/// This is the only thing turbofuck reads without clap. Don't add to it:
+/// whatever isn't plainly a file goes to clap, the names of commands included.
+fn only_a_file(argument: &OsStr) -> Option<PathBuf> {
+    let is_option = argument.as_encoded_bytes().starts_with(b"-") && argument != "-";
+    let is_command = COMMANDS.iter().any(|&command| argument == command);
+    (!argument.is_empty() && !is_option && !is_command).then(|| argument.into())
 }
 
 /// Parses command-line arguments, without the executable's name.
@@ -499,10 +489,10 @@ mod tests {
     }
 
     #[test]
-    fn a_file_alone_is_recognized_without_the_full_command_line() {
+    fn a_file_alone_is_the_same_with_and_without_clap() {
         for file in ["program.bf", "-", "a b", "updat", "žvrk", "help.b"] {
             let full = Arguments::try_parse_from(["turbofuck", file]).unwrap();
-            assert_eq!(full.file, only_a_file(&file.into()), "{file}");
+            assert_eq!(full.file, only_a_file(file.as_ref()), "{file}");
             assert!(full.file.is_some() && full.command.is_none(), "{file}");
         }
         for other in [
@@ -516,7 +506,7 @@ mod tests {
             "",
             "-x",
         ] {
-            assert_eq!(only_a_file(&other.into()), None, "{other}");
+            assert_eq!(only_a_file(other.as_ref()), None, "{other}");
         }
         let mut names: Vec<String> = Vec::new();
         for command in command().get_subcommands() {
@@ -526,7 +516,7 @@ mod tests {
         names.sort();
         assert_eq!(names, COMMANDS);
         for name in COMMANDS {
-            assert_eq!(only_a_file(&name.into()), None, "{name}");
+            assert_eq!(only_a_file(name.as_ref()), None, "{name}");
         }
     }
 

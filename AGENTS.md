@@ -25,6 +25,8 @@ cargo fmt --all --check && cargo clippy --all-targets --all-features --locked --
   step.
 - `src/cli.rs` reads the options and draws the help, `src/console.rs` is the
   program's input and output, and `src/update.rs` is `turbofuck update`.
+- A file name on its own skips clap, to start faster. That's a single exception:
+  don't extend it, and don't take it as a precedent. clap parses everything else.
 - `src/start.rs` replaces Rust's own start-up on Macs with Apple silicon, where
   each system function a program links to makes it start later. It looks the
   functions up when they're first called.
