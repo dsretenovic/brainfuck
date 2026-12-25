@@ -20,7 +20,12 @@ enum Ending {
 
 /// Runs a program one command at a time. Returns what it printed and how it
 /// ended, or nothing if it ran out of patience.
-fn run_plainly(source: &[u8], input: &[u8], settings: &Settings) -> Option<(Vec<u8>, Ending)> {
+fn run_plainly(
+    source: &[u8],
+    input: &[u8],
+    settings: &Settings,
+    patience: usize,
+) -> Option<(Vec<u8>, Ending)> {
     let largest: u64 = match settings.cell_size {
         CellSize::Bits8 => 0xff,
         CellSize::Bits16 => 0xffff,
@@ -31,7 +36,7 @@ fn run_plainly(source: &[u8], input: &[u8], settings: &Settings) -> Option<(Vec<
     let mut input = input.iter();
     let mut output = Vec::new();
     let (mut at, mut pointer) = (0, 0);
-    for _ in 0..PATIENCE {
+    for _ in 0..patience {
         let Some(command) = source.get(at) else {
             return Some((output, Ending::Finished));
         };
@@ -73,6 +78,25 @@ fn run_plainly(source: &[u8], input: &[u8], settings: &Settings) -> Option<(Vec<
         at += 1;
     }
     None
+}
+
+fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) -> Option<Ending> {
+    let expected = run_plainly(source, input, settings, patience)?;
+    let program = Program::parse(source).unwrap();
+    let mut output = Vec::new();
+    let ending = match machine::run(&program, settings, &mut &input[..], &mut output) {
+        Ok(()) => Ending::Finished,
+        Err(Stop::BeforeTape(offset)) => Ending::BeforeTape(offset),
+        Err(Stop::AfterTape(offset)) => Ending::AfterTape(offset),
+        Err(stop) => panic!("{stop:?}"),
+    };
+    assert_eq!(
+        (output, ending),
+        expected,
+        "{} with {input:?} and {settings:?}",
+        String::from_utf8_lossy(source)
+    );
+    Some(expected.1)
 }
 
 /// A small random number generator (xorshift64*), so runs can be repeated.
@@ -163,29 +187,111 @@ fn shortcuts_change_nothing_about_random_programs() {
             .map(|_| random.below(256) as u8)
             .collect();
 
-        let Some(expected) = run_plainly(&source, &input, &settings) else {
+        let Some(ending) = compare(&source, &input, &settings, PATIENCE) else {
             continue;
         };
-        let program = Program::parse(&source).unwrap();
-        let mut output = Vec::new();
-        let ending = match machine::run(&program, &settings, &mut &input[..], &mut output) {
-            Ok(()) => Ending::Finished,
-            Err(Stop::BeforeTape(offset)) => Ending::BeforeTape(offset),
-            Err(Stop::AfterTape(offset)) => Ending::AfterTape(offset),
-            Err(stop) => panic!("{stop:?}"),
-        };
-        let source = String::from_utf8(source).unwrap();
-        assert_eq!(
-            (output, ending),
-            expected,
-            "{source} with {input:?} and {settings:?}"
-        );
         compared += 1;
-        stopped += usize::from(expected.1 != Ending::Finished);
+        stopped += usize::from(ending != Ending::Finished);
     }
     // Otherwise the comparison would say little.
     assert!(compared > PROGRAMS / 2, "only {compared} programs ended");
     assert!(stopped > PROGRAMS / 20, "only {stopped} left the tape");
     assert!(compared - stopped > PROGRAMS / 5, "{stopped} left the tape");
     println!("{compared} programs ended, {stopped} of them by leaving the tape");
+}
+
+#[test]
+fn loops_with_resets_and_transfers_on_short_tapes() {
+    let mut random = Random(0x6c6f_6f70_7362_6669);
+    let bodies: &[&[u8]] = &[
+        b"[-]++",
+        b"[+]--",
+        b"[->+<]",
+        b"[->+>+<<]",
+        b"[->[-]++<]",
+        b"[->+[->+++<]>[-]<<]",
+        b"[->+[->+++<]>+<<]",
+        b"[->>]",
+        b"[+<<]",
+        b"[>+>]",
+        b"[>[->+<]>>]",
+        b"[->>[-<+>]>]",
+        b"[-[->+<]>[->+<]>>]",
+    ];
+    let mut compared = 0;
+    for _ in 0..5000 {
+        let settings = Settings {
+            cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+            tape: NonZeroUsize::new(1 + random.below(12)).unwrap(),
+            wrap: random.pick(&[true, false]),
+            ..Settings::default()
+        };
+        let mut source = b",>,>,>,<<<".to_vec();
+        source.extend_from_slice(random.pick(bodies));
+        source.extend_from_slice(b".>.>.>.>.>.>.>.>.>.>.>.");
+        let input: [u8; 4] = std::array::from_fn(|_| random.below(6) as u8);
+        compared += usize::from(compare(&source, &input, &settings, PATIENCE).is_some());
+    }
+    assert!(compared > 3500);
+}
+
+#[test]
+fn scans_stop_at_the_first_zero_on_their_stride() {
+    let mut random = Random(0x7363_616e_6e69_6e67);
+    for _ in 0..500 {
+        let stride = random.pick(&[1, 2]);
+        let length = 12 + random.below(60);
+        let (step, back) = random.pick(&[(">", "<"), ("<", ">")]);
+        let step = step.repeat(stride);
+        let back = back.repeat(stride);
+        let start = if step.starts_with('<') {
+            back.repeat(length + 1)
+        } else {
+            String::new()
+        };
+        // A marker follows the first zero. Cells between strides stay zero.
+        let fill = format!("+{step}").repeat(length);
+        let rewind = back.repeat(length + 1);
+        let source = format!("{start}{fill}{step}+++{rewind}[{step}].{step}.");
+        let settings = Settings {
+            cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+            tape: NonZeroUsize::new(stride * (length + 1) + 1).unwrap(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            compare(source.as_bytes(), &[], &settings, PATIENCE),
+            Some(Ending::Finished)
+        );
+    }
+}
+
+#[test]
+fn repeated_loops_match_after_thousands_of_back_jumps() {
+    let mut random = Random(0x7265_7065_6174_6564);
+    for _ in 0..32 {
+        let settings = Settings {
+            cell_size: random.pick(&[CellSize::Bits16, CellSize::Bits32]),
+            tape: NonZeroUsize::new(random.pick(&[7, 23, 24, 25, 64])).unwrap(),
+            wrap: random.pick(&[true, false]),
+            ..Settings::default()
+        };
+        // Count down by two so the inner loop runs long enough to record.
+        // Repeat from the same state, with output between runs. Some loops
+        // reach beyond the recorded cells or cross a real tape boundary.
+        let amount = "+".repeat(2 * (4100 + random.below(700)));
+        let distance: usize = random.pick(&[1, 5, 23, 24, 25]);
+        // Keep the destination distinct from both loop counters.
+        let size = settings.tape.get();
+        let distance = if settings.wrap
+            && (distance.is_multiple_of(size) || (distance + 1).is_multiple_of(size))
+        {
+            size + 1
+        } else {
+            distance
+        };
+        let right = ">".repeat(distance);
+        let left = "<".repeat(right.len());
+        let source = format!("++[>{amount}[--{right}++{left}]{right}.[-]{left}<-]");
+        assert!(compare(source.as_bytes(), &[], &settings, 1_000_000).is_some());
+    }
 }

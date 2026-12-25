@@ -354,3 +354,51 @@ fn failing_input_and_output_stop_the_program() {
         result => panic!("{result:?}"),
     }
 }
+
+#[test]
+fn a_reset_in_a_loop_matters_only_if_the_loop_runs() {
+    for cell_size in SIZES {
+        let settings = Settings {
+            cell_size,
+            ..tape(4)
+        };
+        let source = ",>++++<[- >++[-]+++ >++ <<]>.>.";
+        assert_eq!(output(source, &[0], &settings), [4, 0]);
+        assert_eq!(output(source, &[5], &settings), [3, 10]);
+        // The inner transfer can be dropped only if its result is overwritten.
+        assert_eq!(output("+++[->+[->++<]>[-]<<]>.>.", &[], &settings), [0, 0]);
+        assert_eq!(output("+++[->+[->++<]>+<<]>.>.", &[], &settings), [0, 9]);
+    }
+}
+
+#[test]
+fn shortcuts_preserve_the_first_bad_move() {
+    for (source, cells, bad) in [
+        ("+[->>+<<]", 2, 4),
+        ("+[->+>+<<]", 2, 5),
+        ("+[- >>[-] <<]", 2, 5),
+        ("+[->>><<+<]", 3, 5),
+        ("+[->>]", 2, 4),
+        ("+>+<[>+>]", 2, 7),
+    ] {
+        let (_, stopped) = run(source, &[], &tape(cells));
+        assert!(
+            matches!(stopped, Err(Stop::AfterTape(i)) if i == bad),
+            "{source}: {stopped:?}"
+        );
+    }
+    // A skipped inner loop may point out of range. The outer one still runs.
+    assert_eq!(output("+[>[->+<]<-].", &[], &tape(2)), [0]);
+    assert_eq!(output("++[->+>+<<]>.>.", &[], &wrapping_tape(3)), [2, 2]);
+}
+
+#[test]
+fn a_sweep_can_fall_back_part_way_through() {
+    // The last pass tries to move beyond the end of the tape.
+    let source = "+>>+<<[>+>]";
+    let (_, result) = run(source, &[], &tape(4));
+    assert!(matches!(result, Err(Stop::AfterTape(9))));
+    assert_eq!(output("+>>+<<[->>><].>>.", &[], &wrapping_tape(4)), [0, 0]);
+    // Wrapping a stride onto itself still changes the cell on every pass.
+    assert_eq!(output("+++[->>].", &[], &wrapping_tape(2)), [0]);
+}
