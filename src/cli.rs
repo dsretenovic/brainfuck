@@ -11,13 +11,12 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
 
 use anstream::stream::{AsLockedWrite, RawStream};
 use anstream::{AutoStream, ColorChoice};
 use clap::builder::styling::{AnsiColor, Style, Styles};
-use clap::builder::{PossibleValue, StyledStr};
+use clap::builder::{PathBufValueParser, PossibleValue, StyledStr, TypedValueParser};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
@@ -29,6 +28,9 @@ pub const DESCRIPTION: &str = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
 
 /// Far more than any program needs, and still little enough for one computer.
 const LONGEST_TAPE: usize = 1_000_000_000;
+
+/// The names of all commands, which can't be files unless `--` or `./` says so.
+const COMMANDS: [&str; 4] = ["help", "update", "upgrade", "version"];
 
 const EXAMPLES: [(&str, &str); 3] = [
     ("turbofuck program.bf", "Run a program"),
@@ -174,22 +176,54 @@ pub fn help() -> StyledStr {
     command().render_help()
 }
 
+/// The command line that starts most programs: only a file. Setting up all of
+/// [`Arguments`] takes longer than many programs run, so this comes first. It
+/// turns down anything else, the names of commands included.
+fn only_a_file(argument: &OsString) -> Option<PathBuf> {
+    let file = PathBufValueParser::new().try_map(|file| {
+        if COMMANDS.iter().any(|&command| file == Path::new(command)) {
+            Err("a command")
+        } else {
+            Ok(file)
+        }
+    });
+    Command::new("turbofuck")
+        .no_binary_name(true)
+        .disable_help_flag(true)
+        .disable_help_subcommand(true)
+        .disable_version_flag(true)
+        .arg(Arg::new("file").value_parser(file))
+        .try_get_matches_from([argument])
+        .ok()?
+        .remove_one("file")
+}
+
 /// Parses command-line arguments, without the executable's name.
 pub fn parse_args<I, S>(args: I) -> Result<CliCommand, clap::Error>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if let [argument] = &args[..]
+        && let Some(file) = only_a_file(argument)
+    {
+        return Ok(CliCommand::Run(file, Settings::default()));
+    }
     // Take `--no-color` out before parsing: clap lets a root option stand
     // beside a command only when it's global, and its built-in `help` treats
     // everything after it as a command name. After `--` it's a file name.
     let mut options = true;
-    let args = args.into_iter().map(Into::into).filter(|argument| {
+    let args = args.into_iter().filter(|argument| {
         options &= argument != "--";
         !(options && argument == "--no-color")
     });
-    let mut matches = command()
-        .try_get_matches_from(std::iter::once("turbofuck".into()).chain(args))
+    let args: Vec<OsString> = std::iter::once("turbofuck".into()).chain(args).collect();
+    // Drawing the help takes longer than running a short program, so that only
+    // happens when clap has something to say.
+    let mut matches = Arguments::command()
+        .try_get_matches_from(&args)
+        .or_else(|_| command().try_get_matches_from(&args))
         .map_err(name_extra_argument)?;
     let arguments = Arguments::from_arg_matches_mut(&mut matches)?;
     Ok(match (arguments.command, arguments.file) {
@@ -241,7 +275,7 @@ fn colors(terminal: bool, no_color: bool) -> ColorChoice {
 
 /// Prints what clap stopped at: help or the version to stdout with exit 0, or
 /// a mistake to stderr with exit 2.
-pub fn report(error: &clap::Error, no_color: bool) -> ExitCode {
+pub fn report(error: &clap::Error, no_color: bool) -> u8 {
     let text = error.render();
     let shown = match error.kind() {
         ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
@@ -250,8 +284,8 @@ pub fn report(error: &clap::Error, no_color: bool) -> ExitCode {
         _ => write_styled(io::stderr(), &text, no_color),
     };
     match shown {
-        Ok(()) => ExitCode::from(error.exit_code().clamp(0, 255) as u8),
-        Err(_) => ExitCode::FAILURE,
+        Ok(()) => error.exit_code().clamp(0, 255) as u8,
+        Err(_) => 1,
     }
 }
 
@@ -461,6 +495,38 @@ mod tests {
             ] {
                 assert_eq!(parse_args(&args).unwrap(), command, "{args:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_file_alone_is_recognized_without_the_full_command_line() {
+        for file in ["program.bf", "-", "a b", "updat", "žvrk", "help.b"] {
+            let full = Arguments::try_parse_from(["turbofuck", file]).unwrap();
+            assert_eq!(full.file, only_a_file(&file.into()), "{file}");
+            assert!(full.file.is_some() && full.command.is_none(), "{file}");
+        }
+        for other in [
+            "-h",
+            "--help",
+            "-V",
+            "--version",
+            "--wrap",
+            "--eof",
+            "--",
+            "",
+            "-x",
+        ] {
+            assert_eq!(only_a_file(&other.into()), None, "{other}");
+        }
+        let mut names: Vec<String> = Vec::new();
+        for command in command().get_subcommands() {
+            names.push(command.get_name().into());
+            names.extend(command.get_all_aliases().map(Into::into));
+        }
+        names.sort();
+        assert_eq!(names, COMMANDS);
+        for name in COMMANDS {
+            assert_eq!(only_a_file(&name.into()), None, "{name}");
         }
     }
 

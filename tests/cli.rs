@@ -261,3 +261,86 @@ fn a_reader_that_has_seen_enough_ends_the_program_quietly() {
         "{output:?}"
     );
 }
+
+/// A copy of turbofuck outside a build folder updates with the installer. A
+/// stand-in for curl plays GitHub and hands out an installer that only notes
+/// what it was asked to do.
+#[cfg(unix)]
+#[test]
+fn an_update_runs_the_installer_for_the_latest_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = fs::canonicalize(folder("update")).unwrap();
+    let copy = folder.join("turbofuck");
+    fs::copy(env!("CARGO_BIN_EXE_turbofuck"), &copy).unwrap();
+    let curl = folder.join("curl");
+    let update = |answer: &str, installer: &str| {
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*write-out*) {answer} ;;\n*) echo '{installer}' ;;\nesac\n"
+        );
+        fs::write(&curl, script).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        std::process::Command::new(&copy)
+            .arg("update")
+            .env("PATH", format!("{}:/usr/bin:/bin", folder.display()))
+            .env("HOME", &folder)
+            .env_remove("CARGO_HOME")
+            .output()
+            .unwrap()
+    };
+    let release = |version: &str| {
+        format!("printf '302 https://github.com/dsretenovic/turbofuck/releases/tag/v{version}'")
+    };
+    let note = "echo \"$TURBOFUCK_VERSION\" > \"$TURBOFUCK_INSTALL_DIR/ran\"";
+
+    let current = update(&release(env!("CARGO_PKG_VERSION")), note);
+    let shown = String::from_utf8(current.stdout).unwrap();
+    assert!(shown.ends_with("is the latest version.\n"), "{shown}");
+    assert!(!folder.join("ran").exists());
+
+    let newer = update(&release("999.0.0"), note);
+    let shown = String::from_utf8(newer.stdout).unwrap();
+    assert!(
+        shown.ends_with("to 999.0.0 with the installer.\n"),
+        "{shown}"
+    );
+    assert_eq!(newer.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(folder.join("ran")).unwrap(), "999.0.0\n");
+
+    let failed = message(update(&release("999.0.0"), "exit 3"), 1);
+    assert!(failed.contains("didn't finish the update"), "{failed}");
+    let offline = message(update("echo no network >&2; exit 6", note), 1);
+    assert_eq!(
+        offline,
+        "turbofuck: can't check the latest release: no network\n"
+    );
+}
+
+/// `turbofuck program.bf >&-` in a shell.
+#[cfg(unix)]
+#[test]
+fn closed_input_and_output_are_empty_and_ignored() {
+    let run = |redirection: &str| {
+        let script = format!("\"$0\" --cell-bits 16 --eof -1 tests/fixtures/copy.bf {redirection}");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, env!("CARGO_BIN_EXE_turbofuck")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{redirection}: {output:?}");
+        assert!(output.stderr.is_empty(), "{redirection}: {output:?}");
+        output.stdout
+    };
+    assert_eq!(run("<&-"), b"");
+    assert_eq!(run("<tests/fixtures/copy.bf >&-"), b"");
+}
+
+/// More lines than go out one by one, and a last one without an end.
+#[test]
+fn many_short_lines_arrive_in_order() {
+    let bytes: Vec<u8> = (0..5000)
+        .flat_map(|line| format!("{line}\n").into_bytes())
+        .chain(*b"end")
+        .collect();
+    let args = ["--cell-bits", "16", "--eof", "-1", "tests/fixtures/copy.bf"];
+    assert_eq!(output(&args, &bytes), bytes);
+}

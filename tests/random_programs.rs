@@ -5,7 +5,7 @@
 use std::num::NonZeroUsize;
 
 use turbofuck::machine::{self, CellSize, Eof, Settings, Stop};
-use turbofuck::program::Program;
+use turbofuck::program::{Patience, Program};
 
 const PROGRAMS: usize = 20_000;
 /// Many random programs never end. This is how many commands each may run.
@@ -82,21 +82,45 @@ fn run_plainly(
 
 fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) -> Option<Ending> {
     let expected = run_plainly(source, input, settings, patience)?;
-    let program = Program::parse(source).unwrap();
-    let mut output = Vec::new();
-    let ending = match machine::run(&program, settings, &mut &input[..], &mut output) {
-        Ok(()) => Ending::Finished,
-        Err(Stop::BeforeTape(offset)) => Ending::BeforeTape(offset),
-        Err(Stop::AfterTape(offset)) => Ending::AfterTape(offset),
-        Err(stop) => panic!("{stop:?}"),
+    // Work the loops out before the first step, and bit by bit on the way.
+    let at_once = Patience {
+        steps: 0,
+        times: 0,
+        extra: 0,
     };
-    assert_eq!(
-        (output, ending),
-        expected,
-        "{} with {input:?} and {settings:?}",
-        String::from_utf8_lossy(source)
-    );
+    let on_the_way = Patience {
+        steps: 1 + ((7 * source.len() + input.len()) % 61) as u32,
+        times: (source.len() % 3) as u32,
+        extra: 0,
+    };
+    for patience in [at_once, on_the_way] {
+        let mut program = Program::parse(source).unwrap();
+        program.patience = patience;
+        let mut output = Vec::new();
+        let ending = match machine::run(&mut program, settings, &mut &input[..], &mut output) {
+            Ok(()) => Ending::Finished,
+            Err(Stop::BeforeTape(offset)) => Ending::BeforeTape(offset),
+            Err(Stop::AfterTape(offset)) => Ending::AfterTape(offset),
+            Err(stop) => panic!("{stop:?}"),
+        };
+        assert_eq!(
+            (output, ending),
+            expected,
+            "{} with {input:?}, {settings:?} and {patience:?}",
+            String::from_utf8_lossy(source)
+        );
+    }
     Some(expected.1)
+}
+
+/// This loop moves left by one cell per round. After thousands of rounds it has
+/// its own routine, and that has to stop where a round begins with a move right
+/// and a search that runs off the tape.
+#[test]
+fn a_routine_can_hand_over_to_a_block_at_the_edge_of_the_tape() {
+    let source = [&[b'>'; 12_000][..], b"+>+<[>[<]+>+>+<<]"].concat();
+    let ending = compare(&source, b"", &Settings::default(), 10_000_000);
+    assert_eq!(ending, Some(Ending::BeforeTape(12_007)));
 }
 
 /// A small random number generator (xorshift64*), so runs can be repeated.

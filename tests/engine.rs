@@ -10,14 +10,14 @@ use turbofuck::program::Program;
 
 const SIZES: [CellSize; 3] = [CellSize::Bits8, CellSize::Bits16, CellSize::Bits32];
 
-fn parse(source: &str) -> Program {
+fn parse(source: &str) -> Program<'_> {
     Program::parse(source.as_bytes()).expect("the brackets match")
 }
 
 /// What a program printed and how it ended.
 fn run(source: &str, input: &[u8], settings: &Settings) -> (Vec<u8>, Result<(), Stop>) {
     let mut output = Vec::new();
-    let result = machine::run(&parse(source), settings, &mut &input[..], &mut output);
+    let result = machine::run(&mut parse(source), settings, &mut &input[..], &mut output);
     (output, result)
 }
 
@@ -126,9 +126,15 @@ fn other_characters_are_ignored() {
         source.extend_from_slice(&comments);
         source.push(*command);
     }
-    let program = Program::parse(&source).unwrap();
+    let mut program = Program::parse(&source).unwrap();
     let mut shown = Vec::new();
-    machine::run(&program, &Settings::default(), &mut io::empty(), &mut shown).unwrap();
+    machine::run(
+        &mut program,
+        &Settings::default(),
+        &mut io::empty(),
+        &mut shown,
+    )
+    .unwrap();
     assert_eq!(shown, [6]);
     assert_eq!(prints(""), []);
     assert_eq!(prints("no commands here"), []);
@@ -205,6 +211,7 @@ fn moving_off_the_tape_stops_at_the_exact_command() {
     };
     assert_eq!(after(">", &tape(1)), 0);
     assert_eq!(after(">>>>>>>", &tape(5)), 4);
+    assert_eq!(after(">> and\n>>", &tape(4)), 8, "the last of joined moves");
     assert_eq!(after("+[>+]", &tape(5)), 2);
     assert_eq!(after("+[->>+<<]>", &tape(2)), 4);
     assert_eq!(after("+[->>+<<]>", &tape(1)), 3);
@@ -279,7 +286,7 @@ impl Write for Recorder<'_> {
 fn a_question_is_shown_before_the_program_waits_for_its_answer() {
     let events = RefCell::new(Vec::new());
     machine::run(
-        &parse("+.,."),
+        &mut parse("+.,."),
         &Settings::default(),
         &mut Recorder(&events),
         &mut Recorder(&events),
@@ -309,7 +316,7 @@ fn input_that_ended_is_not_asked_again() {
     let mut input = Script(vec![Ok(b"x"), Ok(b"")]);
     let mut output = Vec::new();
     machine::run(
-        &parse(",.,.,.,."),
+        &mut parse(",.,.,.,."),
         &Settings::default(),
         &mut input,
         &mut output,
@@ -323,7 +330,13 @@ fn an_interrupted_read_is_tried_again() {
     let interrupted = || Err(io::ErrorKind::Interrupted.into());
     let mut input = Script(vec![interrupted(), interrupted(), Ok(b"x")]);
     let mut output = Vec::new();
-    machine::run(&parse(",."), &Settings::default(), &mut input, &mut output).unwrap();
+    machine::run(
+        &mut parse(",."),
+        &Settings::default(),
+        &mut input,
+        &mut output,
+    )
+    .unwrap();
     assert_eq!(output, b"x");
 }
 
@@ -344,12 +357,12 @@ impl Write for Closed {
 fn failing_input_and_output_stop_the_program() {
     let settings = Settings::default();
     let mut input = Script(vec![Err(io::ErrorKind::PermissionDenied.into())]);
-    match machine::run(&parse(",."), &settings, &mut input, &mut Vec::new()) {
+    match machine::run(&mut parse(",."), &settings, &mut input, &mut Vec::new()) {
         Err(Stop::Input(error)) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
         result => panic!("{result:?}"),
     }
     // The loop never ends by itself.
-    match machine::run(&parse("+[.]"), &settings, &mut io::empty(), &mut Closed) {
+    match machine::run(&mut parse("+[.]"), &settings, &mut io::empty(), &mut Closed) {
         Err(Stop::Output(error)) => assert_eq!(error.kind(), io::ErrorKind::BrokenPipe),
         result => panic!("{result:?}"),
     }

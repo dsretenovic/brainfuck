@@ -1,8 +1,10 @@
+#![cfg_attr(all(target_os = "macos", target_arch = "aarch64", not(test)), no_main)]
+
 use std::ffi::OsString;
-use std::fs;
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::process::ExitCode;
 
 use turbofuck::cli::{self, CliCommand};
 use turbofuck::console;
@@ -13,8 +15,16 @@ use turbofuck::update;
 /// How many unmatched brackets are worth listing one by one.
 const LISTED_BRACKETS: usize = 10;
 
-fn main() -> ExitCode {
-    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+#[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
+mod start;
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(test))))]
+fn main() -> std::process::ExitCode {
+    start(std::env::args_os().skip(1).collect()).into()
+}
+
+/// Does what the arguments ask for and returns the exit code.
+fn start(arguments: Vec<OsString>) -> u8 {
     let no_color = cli::no_color_requested(&arguments);
     let result = if arguments.is_empty() {
         print_help_without_program()
@@ -27,12 +37,12 @@ fn main() -> ExitCode {
         }
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(message) => {
             for line in message.lines() {
                 eprintln!("turbofuck: {line}");
             }
-            ExitCode::FAILURE
+            1
         }
     }
 }
@@ -51,6 +61,27 @@ fn print(text: &str) -> Result<(), String> {
     }
 }
 
+/// Reads a file like [`std::fs::read`], but doesn't ask for its length first or
+/// close it afterwards. Most programs fit in one read.
+fn read(file: &Path) -> io::Result<Vec<u8>> {
+    let mut file = ManuallyDrop::new(File::open(file)?);
+    let mut source = vec![0; 1 << 16];
+    let mut length = 0;
+    loop {
+        match file.read(&mut source[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+        if length == source.len() {
+            source.resize(2 * length, 0);
+        }
+    }
+    source.truncate(length);
+    Ok(source)
+}
+
 /// Runs the program in a file, or says why it couldn't or stopped.
 fn run_file(file: &Path, settings: &Settings) -> Result<(), String> {
     let (name, source) = if file == Path::new("-") {
@@ -58,14 +89,17 @@ fn run_file(file: &Path, settings: &Settings) -> Result<(), String> {
         let read = io::stdin().read_to_end(&mut source);
         ("<stdin>".into(), read.map(|_| source))
     } else {
-        (file.to_string_lossy(), fs::read(file))
+        (file.to_string_lossy(), read(file))
     };
     let source = source.map_err(|error| format!("can't read {name}: {error}"))?;
     let at = |offset| format!("{name}:{}", Location::of(&source, offset));
 
     let program = Program::parse(&source).map_err(|brackets| unmatched(&brackets, at))?;
+    // The process is about to end, which frees a large program much faster than
+    // going through all its parts.
+    let mut program = ManuallyDrop::new(program);
     let stopped = machine::run(
-        &program,
+        &mut program,
         settings,
         &mut console::input(),
         &mut console::output(),

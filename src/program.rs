@@ -3,8 +3,14 @@
 //! Every byte that isn't one of the eight commands is a comment. Repeated
 //! commands are joined, each bracket learns where its partner is, and loops
 //! that only change nearby cells are worked out in advance.
+//!
+//! Working out the other loops takes longer than running them a few times, and
+//! many programs do no more than that. So it only happens once a program has
+//! run for a while, and first where it spends that time.
 
+use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 
 pub(crate) mod nest;
 use nest::{Block, Nest, Starts};
@@ -13,7 +19,7 @@ use nest::{Block, Nest, Starts};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Step {
     /// How many cells to move right, or left when negative.
-    pub by: isize,
+    pub by: i32,
     pub action: Action,
 }
 
@@ -28,59 +34,61 @@ pub enum Action {
     /// A clear loop, followed by any additions on the same cell.
     Set(u32),
     /// Move until a zero, adding to each cell before leaving it.
-    Scan { end: usize, change: u32 },
+    Scan { end: u32, change: u32 },
     /// Find a zero, change it, then search in the opposite direction.
-    ReturnScan { turn: usize, change: u32 },
+    ReturnScan { turn: u32, change: u32 },
     /// A transfer to just one cell, such as `[->+<]`.
-    Move { end: usize, to: i32 },
+    Move { end: u32, to: i32 },
     /// A transfer that adds the source to two different cells.
-    Split { end: usize, first: i16, second: i16 },
+    Split { end: u32, first: i16, second: i16 },
     /// `.`
     Output,
     /// `,`
     Input,
     /// `[`: when the cell is 0, continue after the `]` at this index.
-    Open(usize),
+    Open(u32),
     /// Add, then move and test the closing bracket in one step.
-    AddClose {
-        start: usize,
-        amount: u32,
-        shift: i16,
-    },
-    /// Either bracket of a loop that one routine can run.
-    Nest(usize),
+    AddClose { start: u32, amount: u32, shift: i16 },
+    /// `[` of a loop that one routine can run.
+    Nest(u32),
+    /// `]` of such a loop.
+    Round(u32),
+    /// Add, then do the same as [`Action::Round`] in one step.
+    AddRound { nest: u32, amount: u32, shift: i16 },
     /// The first of several steps that run as one.
-    Block(usize),
+    Block(u32),
     /// `]`: unless the cell is 0, continue after the `[` at this index.
-    Close(usize),
+    Close(u32),
     /// A back edge where a long run of iterations can be remembered.
-    Repeat { start: usize, nest: usize },
+    Repeat { start: u32, nest: u32 },
     /// The `[` of a loop the machine can do at once, as this [`Transfer`] says.
-    Transfer(usize),
+    Transfer(u32),
 }
 
 /// A loop that counts its cell to 0 and adds to or overwrites its neighbors.
 /// For example, `[->+++<]` adds three times its cell to the next one. In
 /// `[->[-]+++<]` only the last round matters, leaving 3 in the next cell.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Transfer {
     /// The loop's `]`.
     pub end: usize,
     /// How far the loop moves to the left and right of its cell. The shortcut
     /// is only right while all of that is on the tape.
-    pub left: isize,
-    pub right: isize,
+    pub left: i32,
+    pub right: i32,
     /// Cells to add to, by distance, and how many times the loop's cell.
-    pub adds: Vec<(isize, u32)>,
+    pub adds: Vec<(i32, u32)>,
     /// Final values for cells reset on each pass, if the loop ran at all.
-    pub sets: Vec<(isize, u32)>,
+    pub sets: Vec<(i32, u32)>,
 }
 
 impl Transfer {
-    fn of(program: &Program, start: usize, end: usize) -> Option<Self> {
-        let (mut at, mut left, mut right) = (0, 0, 0);
-        let mut adds: Vec<(isize, u32)> = Vec::new();
-        let mut sets: Vec<(isize, u32)> = Vec::new();
+    /// Works out the loop between two brackets, or says it isn't a transfer.
+    fn work_out(&mut self, program: &Program, start: usize, end: usize) -> Option<()> {
+        self.adds.clear();
+        self.sets.clear();
+        let Self { adds, sets, .. } = self;
+        let (mut at, mut left, mut right) = (0_i32, 0, 0);
 
         // Walk backwards from the closing bracket. A later reset makes all
         // earlier writes to that cell irrelevant, even in an inner transfer.
@@ -90,22 +98,20 @@ impl Transfer {
             if i != end
                 && let Action::Close(open) = step.action
             {
-                i = open;
+                i = open as usize;
                 step = program.steps[i];
-                let Action::Transfer(index) = step.action else {
-                    return None;
-                };
-                let inner = &program.transfers[index];
+                let inner = program.transfer(i)?;
                 if !inner.sets.is_empty()
-                    || inner
-                        .adds
-                        .iter()
-                        .any(|&(to, _)| !sets.iter().any(|&(cell, _)| cell == at + to))
+                    || inner.adds.iter().any(|&(to, _)| {
+                        !sets
+                            .iter()
+                            .any(|&(cell, _)| Some(cell) == at.checked_add(to))
+                    })
                 {
                     return None;
                 }
-                left = left.min(at + inner.left);
-                right = right.max(at + inner.right);
+                left = left.min(at.checked_add(inner.left)?);
+                right = right.max(at.checked_add(inner.right)?);
                 // Only the source being cleared survives.
                 step.action = Action::Set(0);
             }
@@ -125,7 +131,7 @@ impl Transfer {
                 }
                 _ => return None,
             }
-            at -= step.by;
+            at = at.checked_sub(step.by)?;
             left = left.min(at);
             right = right.max(at);
             i -= 1;
@@ -141,17 +147,37 @@ impl Transfer {
             1 => u32::MAX,
             _ => return None,
         };
-        for (_, amount) in &mut adds {
+        for (_, amount) in adds {
             *amount = amount.wrapping_mul(rounds);
         }
-        Some(Self {
-            end,
-            left,
-            right,
-            adds,
-            sets,
-        })
+        (self.end, self.left, self.right) = (end, left, right);
+        Some(())
     }
+
+    /// The most frequent kinds fit in the step itself. Checking the
+    /// destinations then has to cover all moves on the way.
+    fn as_action(&self) -> Option<Action> {
+        if !self.sets.is_empty() {
+            return None;
+        }
+        let (end, bounds) = (index(self.end), (self.left, self.right));
+        match *self.adds.as_slice() {
+            [(to, 1)] if bounds == (to.min(0), to.max(0)) => Some(Action::Move { end, to }),
+            [(a, 1), (b, 1)] if bounds == (a.min(b).min(0), a.max(b).max(0)) => {
+                Some(Action::Split {
+                    end,
+                    first: a.try_into().ok()?,
+                    second: b.try_into().ok()?,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A step's index as other steps store it.
+fn index(step: usize) -> u32 {
+    u32::try_from(step).expect("a program this long needs 64 GB of memory")
 }
 
 /// A bracket without a partner, by its offset in the source.
@@ -195,37 +221,120 @@ impl fmt::Display for Location {
 /// How many consecutive cells a local loop may use.
 pub(crate) const LOCAL_CELLS: usize = 8;
 
+/// How long to wait before working out loops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Patience {
+    /// How many steps to run before looking where the program is.
+    pub steps: u32,
+    /// How many steps to run for each one there is to work out. It takes about
+    /// as long to work a step out as to run it this many times.
+    pub times: u32,
+    /// How many more steps to count than there are. Working out even the
+    /// smallest loop takes a while, because that code has to be loaded first.
+    pub extra: u32,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            steps: 1024,
+            times: 32,
+            extra: 512,
+        }
+    }
+}
+
+/// An outermost loop without input or output. It's worked out together with
+/// all loops in it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Region {
+    start: usize,
+    end: usize,
+    /// Whether no other loop is around it.
+    alone: bool,
+    /// How many steps ran in it, about.
+    ran: u64,
+    worked_out: bool,
+}
+
 /// A parsed program.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Program {
+pub struct Program<'a> {
+    source: &'a [u8],
     pub steps: Vec<Step>,
     pub transfers: Vec<Transfer>,
     pub(crate) nests: Vec<Nest>,
+    /// The step to go on with after each nest.
+    pub(crate) after: Vec<usize>,
     pub(crate) blocks: Vec<Block>,
-    /// Where each step starts in the source.
-    offsets: Vec<usize>,
+    pub patience: Patience,
+    regions: Vec<Region>,
+    /// How many steps ran.
+    ran: u64,
+    worked_out: bool,
 }
 
-impl Program {
+/// Where each step starts in the source, if somebody wants to know.
+type Offsets = Option<Vec<usize>>;
+
+impl<'a> Program<'a> {
     /// Parses source code, or returns every bracket that has no partner.
-    pub fn parse(source: &[u8]) -> Result<Self, Vec<Unmatched>> {
-        let mut program = Self::default();
-        let mut open = Vec::new();
+    pub fn parse(source: &'a [u8]) -> Result<Self, Vec<Unmatched>> {
+        Self::read(source, &mut None)
+    }
+
+    fn read(source: &'a [u8], offsets: &mut Offsets) -> Result<Self, Vec<Unmatched>> {
+        let mut program = Self {
+            source,
+            // Room for a large program only takes memory once it's used.
+            steps: Vec::with_capacity(source.len().min(1 << 22)),
+            ..Self::default()
+        };
+        // Each open bracket, by step and offset, and the I/O before it.
+        let mut open: Vec<(usize, usize, usize)> = Vec::new();
+        let mut io = 0;
         let mut unmatched = Vec::new();
-        for (offset, &byte) in source.iter().enumerate() {
+        let mut transfer = Transfer::default();
+        let mut next = 0;
+        while let Some(&byte) = source.get(next) {
+            let offset = next;
+            next += 1;
+            if matches!(byte, b'+' | b'-' | b'>' | b'<') {
+                while source.get(next) == Some(&byte) {
+                    next += 1;
+                }
+            }
+            let count = next - offset;
             match byte {
-                b'+' => program.add(1, offset),
-                b'-' => program.add(u32::MAX, offset),
-                b'>' => program.shift(1, offset),
-                b'<' => program.shift(-1, offset),
-                b'.' => program.act(Action::Output, offset),
-                b',' => program.act(Action::Input, offset),
+                b'+' => program.add(count as u32, offset, offsets),
+                b'-' => program.add((count as u32).wrapping_neg(), offset, offsets),
+                b'>' => program.shift(1, count, offset, offsets),
+                b'<' => program.shift(-1, count, offset, offsets),
+                b'.' | b',' => {
+                    io += 1;
+                    let output = byte == b'.';
+                    let action = if output {
+                        Action::Output
+                    } else {
+                        Action::Input
+                    };
+                    program.act(action, offset, offsets);
+                }
                 b'[' => {
-                    program.act(Action::Open(0), offset);
-                    open.push((program.steps.len() - 1, offset));
+                    program.act(Action::Open(0), offset, offsets);
+                    open.push((program.steps.len() - 1, offset, io));
                 }
                 b']' => match open.pop() {
-                    Some((start, _)) => program.close(start, offset),
+                    Some((start, _, before)) => {
+                        program.act(Action::Close(index(start)), offset, offsets);
+                        program.close(start, &mut transfer);
+                        if let Some(offsets) = offsets {
+                            offsets.truncate(program.steps.len());
+                        }
+                        if before == io {
+                            program.add_region(start, open.is_empty());
+                        }
+                    }
                     None => unmatched.push(Unmatched {
                         bracket: ']',
                         offset,
@@ -234,12 +343,11 @@ impl Program {
                 _ => {}
             }
         }
-        unmatched.extend(open.into_iter().map(|(_, offset)| Unmatched {
+        unmatched.extend(open.into_iter().map(|(_, offset, _)| Unmatched {
             bracket: '[',
             offset,
         }));
         if unmatched.is_empty() {
-            program.specialize();
             Ok(program)
         } else {
             unmatched.sort_by_key(|bracket| bracket.offset);
@@ -247,217 +355,67 @@ impl Program {
         }
     }
 
-    /// Keep the original steps in place. An optimized loop can then fall
-    /// through to its body if its assumptions fail at runtime.
-    fn specialize(&mut self) {
-        let (nests, mut by_start) = nest::find(self);
-        by_start.retain(|index| !nests[index].repeats);
-        let blocks = self.find_blocks(&nests, &by_start);
-        self.back_edges();
-        self.transfers();
-        self.combine_steps();
-        self.nests(nests);
-        self.blocks(blocks);
+    /// Where one of the moves of a step is in the source, after this many others.
+    /// Only an error message needs this, so it's worth reading the source again
+    /// instead of keeping it for all steps.
+    pub fn offset(&self, step: usize, moves: usize) -> usize {
+        let mut offsets = Some(Vec::new());
+        let _ = Self::read(self.source, &mut offsets);
+        let start = offsets.map_or(0, |offsets| offsets[step]);
+        let commands = self.source[start..].iter().enumerate();
+        let mut moved = commands.filter(|(_, byte)| matches!(byte, b'<' | b'>'));
+        start + moved.nth(moves).map_or(0, |(distance, _)| distance)
     }
 
-    /// Finds steps that always run one after the other.
-    fn find_blocks(&self, nests: &[Nest], by_start: &Starts) -> Vec<Block> {
-        let mut blocks = Vec::new();
-        let mut start = 0;
-        while start < self.steps.len() {
-            let (mut end, mut length) = (start, 0);
-            while let Some(step) = self.steps.get(end) {
-                end = match step.action {
-                    Action::Stay | Action::Add(_) | Action::Set(_) => end,
-                    Action::Transfer(index) => self.transfers[index].end,
-                    Action::Scan { end, .. } => end,
-                    Action::Open(close) if by_start.get(end).is_some() => close,
-                    _ => break,
-                } + 1;
-                length += 1;
-            }
-            if length >= 4 {
-                blocks.extend(Block::of(self, start..end, nests, by_start));
-            }
-            start = end + 1;
-        }
-        blocks
-    }
-
-    /// Joins the steps of each block.
-    fn blocks(&mut self, mut blocks: Vec<Block>) {
-        for (index, block) in blocks.iter_mut().enumerate() {
-            let action = Action::Block(index);
-            block.first = std::mem::replace(&mut self.steps[block.start], Step { by: 0, action });
-        }
-        self.blocks = blocks;
-    }
-
-    /// Lets each nest's brackets lead to its routine.
-    fn nests(&mut self, mut nests: Vec<Nest>) {
-        for (index, nest) in nests.iter().enumerate() {
-            self.steps[nest.start].action = Action::Nest(index);
-            match &mut self.steps[nest.end].action {
-                Action::Repeat { nest: watched, .. } if nest.repeats => *watched = index,
-                action => *action = Action::Nest(index),
-            }
-        }
-        // Where a loop ends right before the `]` of another, that one ends as
-        // well. The outer loops come last.
-        for index in (0..nests.len()).rev() {
-            if let Some(&Step { by: 0, action }) = self.steps.get(nests[index].next)
-                && let Action::Nest(outer) = action
-                && nests[outer].end == nests[index].next
-            {
-                nests[index].next = nests[outer].next;
-            }
-        }
-        self.nests = nests;
-    }
-
-    /// Looks out for repetition in the outermost loops without I/O.
-    fn back_edges(&mut self) {
-        let mut io = 0;
-        let mut i = 0;
-        while i < self.steps.len() {
-            if io < i || i == 0 {
-                let is_io = |step: &Step| matches!(step.action, Action::Input | Action::Output);
-                let next = self.steps[i..].iter().position(is_io);
-                io = next.map_or(self.steps.len(), |distance| i + distance);
-            }
-            if let Action::Open(end) = self.steps[i].action
-                && end < io
-            {
-                self.steps[end].action = Action::Repeat {
-                    start: i,
-                    nest: usize::MAX,
-                };
-                i = end;
-            }
-            i += 1;
-        }
-    }
-
-    /// Inner transfers are needed to analyze their enclosing loops. Once
-    /// parsing is done, inline the most frequent kinds in the step itself.
-    fn transfers(&mut self) {
-        for i in 0..self.steps.len() {
-            let Action::Transfer(index) = self.steps[i].action else {
-                continue;
-            };
-            // Checking the destinations must cover all intermediate moves.
-            let step = &mut self.steps[i];
-            let t = &self.transfers[index];
-            if !t.sets.is_empty() {
-                continue;
-            }
-            let bounds = (t.left, t.right);
-            let end = t.end;
-            match *t.adds.as_slice() {
-                [(to, 1)] if bounds == (to.min(0), to.max(0)) => {
-                    if let Ok(to) = i32::try_from(to) {
-                        step.action = Action::Move { end, to };
-                    }
-                }
-                [(a, 1), (b, 1)] if bounds == (a.min(b).min(0), a.max(b).max(0)) => {
-                    if let (Ok(first), Ok(second)) = (i16::try_from(a), i16::try_from(b)) {
-                        step.action = Action::Split { end, first, second };
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Does two steps that often follow each other as one.
-    fn combine_steps(&mut self) {
-        for i in 0..self.steps.len().saturating_sub(1) {
-            let Step { by, action } = self.steps[i + 1];
-            match (self.steps[i].action, action) {
-                (Action::Scan { end, change: 0 }, _) => {
-                    if let Some(
-                        [
-                            Step {
-                                by: 0,
-                                action: Action::Add(change),
-                            },
-                            Step {
-                                by: 0,
-                                action:
-                                    Action::Scan {
-                                        end: back,
-                                        change: 0,
-                                    },
-                            },
-                        ],
-                    ) = self.steps.get(end + 1..=end + 2)
-                        && self.steps[end].by == -self.steps[*back].by
-                    {
-                        self.steps[i].action = Action::ReturnScan {
-                            turn: end,
-                            change: *change,
-                        };
-                    }
-                }
-                (Action::Add(amount), Action::Close(start)) => {
-                    if let Ok(shift) = i16::try_from(by) {
-                        self.steps[i].action = Action::AddClose {
-                            start,
-                            amount,
-                            shift,
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Where a step starts in the source.
-    pub fn offset(&self, step: usize) -> usize {
-        self.offsets[step]
-    }
-
-    fn push(&mut self, step: Step, offset: usize) {
+    fn push(&mut self, step: Step, offset: usize, offsets: &mut Offsets) {
         self.steps.push(step);
-        self.offsets.push(offset);
+        if let Some(offsets) = offsets {
+            offsets.push(offset);
+        }
     }
 
     /// Gives the action to the move before it, or to a step of its own.
-    fn act(&mut self, action: Action, offset: usize) {
+    fn act(&mut self, action: Action, offset: usize, offsets: &mut Offsets) {
         match self.steps.last_mut() {
             Some(step) if step.action == Action::Stay => step.action = action,
-            _ => self.push(Step { by: 0, action }, offset),
+            _ => self.push(Step { by: 0, action }, offset, offsets),
         }
     }
 
-    fn add(&mut self, amount: u32, offset: usize) {
+    fn add(&mut self, amount: u32, offset: usize, offsets: &mut Offsets) {
         match self.steps.last_mut() {
             Some(Step {
                 action: Action::Add(total) | Action::Set(total),
                 ..
             }) => *total = total.wrapping_add(amount),
-            _ => self.act(Action::Add(amount), offset),
+            _ => self.act(Action::Add(amount), offset, offsets),
         }
     }
 
-    /// Joins moves only in the same direction and with nothing in between, so
-    /// a move off the tape can be traced to the exact command.
-    fn shift(&mut self, by: isize, offset: usize) {
-        if let (Some(step), Some(start)) = (self.steps.last_mut(), self.offsets.last())
-            && step.action == Action::Stay
-            && step.by.signum() == by
-            && start + step.by.unsigned_abs() == offset
-        {
-            step.by += by;
-        } else {
-            let action = Action::Stay;
-            self.push(Step { by, action }, offset);
+    /// Joins moves only in the same direction, because the first of two others
+    /// can leave the tape.
+    fn shift(&mut self, way: i32, count: usize, mut offset: usize, offsets: &mut Offsets) {
+        let mut left = count;
+        while left > 0 {
+            let count = left.min(i32::MAX as usize);
+            let by = way * count as i32;
+            match self.steps.last_mut() {
+                Some(Step {
+                    by: before,
+                    action: Action::Stay,
+                }) if before.signum() == way && before.checked_add(by).is_some() => *before += by,
+                _ => {
+                    let action = Action::Stay;
+                    self.push(Step { by, action }, offset, offsets);
+                }
+            }
+            offset += count;
+            left -= count;
         }
     }
 
-    fn close(&mut self, start: usize, offset: usize) {
-        self.act(Action::Close(start), offset);
+    /// Finds a shortcut for the loop that just ended.
+    fn close(&mut self, start: usize, transfer: &mut Transfer) {
         let end = self.steps.len() - 1;
         let stride = self.steps[end].by;
         let change = match &self.steps[start + 1..end] {
@@ -472,30 +430,324 @@ impl Program {
         };
         if let Some(change) = change {
             if stride != 0 {
+                let end = index(end);
                 self.steps[start].action = Action::Scan { end, change };
+                self.join_scans(start, stride);
                 return;
             }
             if matches!(change, 1 | u32::MAX) {
                 self.steps.truncate(start + 1);
-                self.offsets.truncate(start + 1);
                 self.steps[start].action = Action::Set(0);
                 return;
             }
         }
 
-        self.steps[start].action = match Transfer::of(self, start, end) {
-            Some(transfer) => {
-                self.transfers.push(transfer);
-                Action::Transfer(self.transfers.len() - 1)
+        if transfer.work_out(self, start, end).is_some() {
+            self.steps[start].action = transfer.as_action().unwrap_or_else(|| {
+                self.transfers.push(transfer.clone());
+                Action::Transfer(index(self.transfers.len() - 1))
+            });
+            return;
+        }
+        self.steps[start].action = Action::Open(index(end));
+        if let Action::Add(amount) = self.steps[end - 1].action
+            && let Ok(shift) = i16::try_from(stride)
+        {
+            let start = index(start);
+            self.steps[end - 1].action = Action::AddClose {
+                start,
+                amount,
+                shift,
+            };
+        }
+    }
+
+    /// Joins the search that starts here with one in the opposite direction
+    /// right before it, if there's only a change between them.
+    fn join_scans(&mut self, start: usize, stride: i32) {
+        if let Action::Scan { change: 0, .. } = self.steps[start].action
+            && self.steps[start].by == 0
+            && start >= 2
+            && let Step {
+                by: 0,
+                action: Action::Add(change),
+            } = self.steps[start - 1]
+            && let Step {
+                by,
+                action: Action::Close(first),
+            } = self.steps[start - 2]
+            && by == -stride
+            && let Action::Scan { end, change: 0 } = self.steps[first as usize].action
+        {
+            self.steps[first as usize].action = Action::ReturnScan { turn: end, change };
+        }
+    }
+
+    /// What the loop that starts here does, if it's a transfer.
+    pub(crate) fn transfer(&self, start: usize) -> Option<Cow<'_, Transfer>> {
+        let (end, adds) = match self.steps[start].action {
+            Action::Transfer(index) => {
+                return Some(Cow::Borrowed(&self.transfers[index as usize]));
             }
-            None => Action::Open(end),
+            Action::Move { end, to } => (end, vec![(to, 1)]),
+            Action::Split { end, first, second } => {
+                (end, vec![(first.into(), 1), (second.into(), 1)])
+            }
+            _ => return None,
         };
+        Some(Cow::Owned(Transfer {
+            end: end as usize,
+            left: adds.iter().fold(0, |left, &(to, _)| left.min(to)),
+            right: adds.iter().fold(0, |right, &(to, _)| right.max(to)),
+            adds,
+            sets: Vec::new(),
+        }))
+    }
+
+    /// Notes a loop without I/O, instead of those in it.
+    fn add_region(&mut self, start: usize, alone: bool) {
+        let Some(Step {
+            action: Action::Open(end),
+            ..
+        }) = self.steps.get(start)
+        else {
+            return;
+        };
+        while self.regions.pop_if(|inner| inner.start > start).is_some() {}
+        self.regions.push(Region {
+            start,
+            end: *end as usize,
+            alone,
+            ran: 0,
+            worked_out: false,
+        });
+    }
+
+    /// Notes that the program ran as many steps as [`Patience`] says and is at
+    /// this one now. Then it may be worth it to work out the loops around it,
+    /// or even everything. Returns whether nothing is left to work out.
+    pub(crate) fn has_run(&mut self, step: usize) -> bool {
+        let Patience {
+            steps,
+            times,
+            extra,
+        } = self.patience;
+        let worth =
+            |ran: u64, length: usize| ran >= (length as u64 + u64::from(extra)) * u64::from(times);
+        self.ran += u64::from(steps);
+        // Much of a program may never run, so all of it has to wait twice as long.
+        if worth(self.ran / 2, self.steps.len()) {
+            self.work_out();
+        } else if let Some(last) = self
+            .regions
+            .partition_point(|region| region.start <= step)
+            .checked_sub(1)
+        {
+            let region = &mut self.regions[last];
+            region.ran += u64::from(steps);
+            let length = region.end - region.start;
+            if step <= region.end && !region.worked_out && worth(region.ran, length) {
+                self.work_out_region(last);
+            }
+        }
+        self.worked_out
+    }
+
+    /// Works out all loops. The original steps stay in place, so an optimized
+    /// loop can fall through to its body if its assumptions fail, and a program
+    /// that's already running can go on from any step.
+    pub fn work_out(&mut self) {
+        if self.worked_out {
+            return;
+        }
+        self.worked_out = true;
+        for index in 0..self.regions.len() {
+            if !self.regions[index].worked_out {
+                self.work_out_region(index);
+            }
+        }
+        // What's left are loops with I/O and the steps outside of loops.
+        let known = self.nests.len();
+        let regions = std::mem::take(&mut self.regions);
+        let mut starts = Starts::new(0..self.steps.len());
+        for (index, nest) in self.nests.iter().enumerate() {
+            starts.set(nest.start, index);
+        }
+        let mut nests = std::mem::take(&mut self.nests);
+        // Inner loops first, and none that are in a region.
+        let mut before = self.steps.len();
+        for region in regions.iter().rev() {
+            nest::find(self, &mut nests, &mut starts, region.end + 1..before);
+            before = region.start;
+        }
+        nest::find(self, &mut nests, &mut starts, 0..before);
+        for nest in &mut nests[known..] {
+            // Only a loop without I/O can repeat itself.
+            nest.repeats = false;
+        }
+        starts.retain(|index| !nests[index].repeats);
+        let blocks = self.find_blocks(&nests, &starts, 0..self.steps.len(), &regions);
+        self.regions = regions;
+        self.install(nests, known, blocks);
+        for nest in 0..known {
+            self.end_with_outer(nest);
+        }
+    }
+
+    /// Works out a loop without I/O and all loops in it.
+    fn work_out_region(&mut self, region: usize) {
+        let region = &mut self.regions[region];
+        region.worked_out = true;
+        let Region {
+            start, end, alone, ..
+        } = *region;
+        let known = self.nests.len();
+        let mut nests = std::mem::take(&mut self.nests);
+        let mut starts = Starts::new(start..end);
+        nest::find(self, &mut nests, &mut starts, start..end);
+        for nest in &mut nests[known..] {
+            // A loop inside another starts often and rarely runs for long.
+            nest.repeats &= alone && nest.start == start;
+        }
+        starts.retain(|index| !nests[index].repeats);
+        let blocks = self.find_blocks(&nests, &starts, start..end, &[]);
+        self.steps[end].action = Action::Repeat {
+            start: index(start),
+            nest: u32::MAX,
+        };
+        // Its `]` has to have its turn.
+        if let Action::AddClose { amount, .. } = self.steps[end - 1].action {
+            self.steps[end - 1].action = Action::Add(amount);
+        }
+        self.install(nests, known, blocks);
+    }
+
+    /// A step as it was before it became the start of a block.
+    pub(crate) fn original(&self, step: usize) -> Option<&Step> {
+        let step = self.steps.get(step)?;
+        match step.action {
+            Action::Block(index) => Some(&self.blocks[index as usize].first),
+            _ => Some(step),
+        }
+    }
+
+    /// Finds steps that always run one after the other. The loops without I/O
+    /// among them have had their turn already.
+    fn find_blocks(
+        &self,
+        nests: &[Nest],
+        starts: &Starts,
+        steps: Range<usize>,
+        all: &[Region],
+    ) -> Vec<Block> {
+        let mut regions = all;
+        let mut blocks = Vec::new();
+        // Loops that need their steps are part of a block, but can have blocks
+        // of their own.
+        let mut inside = Vec::new();
+        let mut start = steps.start;
+        while start < steps.end {
+            if let [region, rest @ ..] = regions
+                && region.start <= start
+            {
+                if region.end < start {
+                    regions = rest;
+                    continue;
+                }
+                if region.start < start || starts.get(start).is_none() {
+                    start = region.end + 1;
+                    continue;
+                }
+            }
+            let (mut end, mut length) = (start, 0);
+            while end < steps.end {
+                end = match self.steps[end].action {
+                    Action::Stay | Action::Add(_) | Action::Set(_) | Action::AddClose { .. } => end,
+                    Action::Transfer(index) => self.transfers[index as usize].end,
+                    Action::Move { end, .. }
+                    | Action::Split { end, .. }
+                    | Action::Scan { end, .. }
+                    | Action::ReturnScan { turn: end, .. } => end as usize,
+                    Action::Open(_) => {
+                        let Some(index) = starts.get(end) else { break };
+                        if nests[index].leaves {
+                            inside.push(end + 1..nests[index].end);
+                        }
+                        nests[index].end
+                    }
+                    // This one is in a region, so its inside is done already.
+                    Action::Nest(_) => {
+                        let Some(index) = starts.get(end) else { break };
+                        nests[index].end
+                    }
+                    _ => break,
+                } + 1;
+                length += 1;
+            }
+            if length >= 4 {
+                blocks.extend(Block::of(self, start..end, nests, starts));
+            }
+            start = end + 1;
+        }
+        for steps in inside {
+            let first = all.partition_point(|region| region.end < steps.start);
+            blocks.extend(self.find_blocks(nests, starts, steps, &all[first..]));
+        }
+        blocks
+    }
+
+    /// Lets the brackets of new nests lead to their routines, and the first
+    /// step of each block to all of it.
+    fn install(&mut self, nests: Vec<Nest>, known: usize, blocks: Vec<Block>) {
+        self.nests = nests;
+        for i in known..self.nests.len() {
+            let (id, nest) = (index(i), &self.nests[i]);
+            self.steps[nest.start].action = Action::Nest(id);
+            match &mut self.steps[nest.end].action {
+                Action::Repeat { nest: watched, .. } if nest.repeats => *watched = id,
+                action => *action = Action::Round(id),
+            }
+            if let Action::AddClose { amount, shift, .. } = self.steps[nest.end - 1].action {
+                self.steps[nest.end - 1].action = Action::AddRound {
+                    nest: id,
+                    amount,
+                    shift,
+                };
+            }
+            self.after.push(nest.end + 1);
+        }
+        // The outer loops come last.
+        for i in (known..self.nests.len()).rev() {
+            self.end_with_outer(i);
+        }
+        for mut block in blocks {
+            let action = Action::Block(index(self.blocks.len()));
+            block.first = std::mem::replace(&mut self.steps[block.start], Step { by: 0, action });
+            self.blocks.push(block);
+        }
+    }
+
+    /// Where a loop ends right before the `]` of another, that one ends as well.
+    fn end_with_outer(&mut self, nest: usize) {
+        let after = self.after[nest];
+        if let Some(&Step { by: 0, action }) = self.steps.get(after)
+            && let Action::Round(outer) = action
+        {
+            self.after[nest] = self.after[outer as usize];
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program with all its loops worked out.
+    fn worked_out(source: &str) -> Program<'_> {
+        let mut program = Program::parse(source.as_bytes()).unwrap();
+        program.work_out();
+        program
+    }
 
     fn unmatched(source: &str) -> Vec<(char, usize)> {
         Program::parse(source.as_bytes())
@@ -537,47 +789,46 @@ mod tests {
         assert_eq!(steps("++ and -- more"), 1);
         assert_eq!(steps(">>>+"), 1, "a move joins the command after it");
         assert_eq!(steps("><"), 2, "the first move can leave the tape");
-        assert_eq!(steps("> >"), 2, "either move can be the one that does");
+        assert_eq!(steps("> and >"), 1, "both leave it at the same end");
     }
 
     #[test]
     fn steps_that_often_follow_each_other_run_as_one() {
         use Action::*;
-        let step = |source: &[u8], i: usize| Program::parse(source).unwrap().steps[i].action;
-        assert!(matches!(step(b"[>>]+[<<]", 0), ReturnScan { .. }));
-        assert!(matches!(step(b"[>>]+[<]", 0), Scan { .. }));
-        assert!(matches!(step(b"[>]+[-<]", 0), Scan { .. }));
-        assert!(matches!(step(b"[.-]", 2), AddClose { .. }));
-        assert!(matches!(step(b"[->+<]", 0), Move { .. }));
-        assert!(matches!(step(b"[->+>+<<]", 0), Split { .. }));
-        assert!(matches!(step(b"[->++<]", 0), Transfer(_)));
+        let step = |source: &str, i: usize| worked_out(source).steps[i].action;
+        assert!(matches!(step("[>>]+[<<]", 0), ReturnScan { .. }));
+        assert!(matches!(step("[>>]+[<]", 0), Scan { .. }));
+        assert!(matches!(step("[>]+[-<]", 0), Scan { .. }));
+        assert!(matches!(step("[.-]", 2), AddClose { .. }));
+        assert!(matches!(step("[->+<]", 0), Move { .. }));
+        assert!(matches!(step("[->+>+<<]", 0), Split { .. }));
+        assert!(matches!(step("[->++<]", 0), Transfer(_)));
         // Four steps make a block, unless something has to happen in between.
-        assert!(matches!(step(b">+>-[-]>[->+<]", 0), Block(0)));
-        assert!(matches!(step(b">+>-.>[->+<]", 0), Add(1)));
+        assert!(matches!(step(">+>-[-]>[->+<]", 0), Block(0)));
+        assert!(matches!(step(">+>-.>[->+<]", 0), Add(1)));
     }
 
     #[test]
     fn outer_loops_with_a_routine_end_when_their_last_inner_loop_does() {
-        let program = Program::parse(b",[>[>[-<+<+>>]<[-]]]").unwrap();
-        let nests = &program.nests;
-        assert!(nests.iter().all(|nest| nest.next == program.steps.len()));
+        let program = worked_out(",[>[>[-<+<+>>]<[-]]]");
+        let end = program.steps.len();
+        assert_eq!(program.after, vec![end; program.nests.len()]);
     }
 
     #[test]
     fn only_loops_without_io_can_be_replayed() {
-        let cached = |source: &[u8]| {
-            Program::parse(source)
-                .unwrap()
+        let cached = |source: &str| {
+            worked_out(source)
                 .steps
                 .iter()
                 .filter(|s| matches!(s.action, Action::Repeat { .. }))
                 .count()
         };
-        assert_eq!(cached(b"[--]"), 1);
-        assert_eq!(cached(b"[--[--]]"), 1);
-        assert_eq!(cached(b"[[.]-]"), 0);
-        assert_eq!(cached(b"[[,]-]"), 0);
-        assert_eq!(cached(b"[--].[--]"), 2);
+        assert_eq!(cached("[--]"), 1);
+        assert_eq!(cached("[--[--]]"), 1);
+        assert_eq!(cached("[[.]-]"), 0);
+        assert_eq!(cached("[[,]-]"), 0);
+        assert_eq!(cached("[--].[--]"), 2);
     }
 
     #[test]
@@ -596,12 +847,16 @@ mod tests {
 
     #[test]
     fn only_loops_that_count_to_0_are_worked_out() {
-        let worked_out = |source: &str| Program::parse(source.as_bytes()).unwrap().transfers.len();
+        let transfers = |source: &str| {
+            let program = Program::parse(source.as_bytes()).unwrap();
+            let steps = 0..program.steps.len();
+            steps.filter(|&i| program.transfer(i).is_some()).count()
+        };
         for source in ["[->[-]<]", "[->+<]", "[>++>-<<-]", "[- comment >+<]"] {
-            assert_eq!(worked_out(source), 1, "{source}");
+            assert_eq!(transfers(source), 1, "{source}");
         }
         for source in ["[]", "[>]", "[--]", "[->+]", "[-.]", "[-,]", "[->[-]<+]"] {
-            assert_eq!(worked_out(source), 0, "{source}");
+            assert_eq!(transfers(source), 0, "{source}");
         }
     }
 }

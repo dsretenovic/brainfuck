@@ -24,21 +24,23 @@ const MEMORY_BITS: u32 = 12;
 
 /// What all routines of a program share.
 pub(super) struct Shared<'a, C> {
-    program: &'a Program,
+    program: &'a Program<'a>,
     /// Where the steps take over.
     pub pointer: usize,
     pub step: usize,
     /// What loops have done before: which loop, and its cells before and after.
-    memory: Vec<(usize, Cells<C>, Cells<C>)>,
+    pub memory: Memory<C>,
 }
 
+type Memory<C> = Vec<(usize, Cells<C>, Cells<C>)>;
+
 impl<'a, C: Cell> Shared<'a, C> {
-    pub fn new(program: &'a Program) -> Self {
+    pub fn new(program: &'a Program, memory: Memory<C>) -> Self {
         Self {
             program,
             pointer: 0,
             step: 0,
-            memory: Vec::new(),
+            memory,
         }
     }
 }
@@ -49,9 +51,9 @@ type Routine<C> = unsafe fn(&Nest, &[Routines<C>], *mut C, usize, usize, &mut Sh
 pub(super) struct Routines<C> {
     routine: Changing<Routine<C>>,
     /// The routine that does the work, if `routine` tries to avoid it.
-    plain: Routine<C>,
+    plain: Changing<Routine<C>>,
     /// The first of the cells to remember.
-    left: i32,
+    left: Changing<i32>,
     /// How often the loop ran, how much work that was, and how often it was
     /// remembered.
     runs: Changing<u32>,
@@ -59,7 +61,9 @@ pub(super) struct Routines<C> {
     hits: Changing<u32>,
     /// What a counted loop does, for each number of rounds.
     table: OnceCell<Box<Table>>,
-    pub nest: Nest,
+    /// How many rounds the steps still have to watch it, if it may repeat itself.
+    pub trials: Changing<u32>,
+    nest: Nest,
 }
 
 /// The effect of some rounds of a counted loop on each of its cells: how many
@@ -102,8 +106,40 @@ impl Table {
     }
 }
 
+/// Chooses a loop's routine when it runs for the first time. Most loops of a
+/// large program never do.
+unsafe fn choose<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe {
+        let this = all.get_unchecked(nest.id);
+        this.choose(len);
+        (this.routine.get())(nest, all, cells, len, pointer, shared)
+    }
+}
+
 impl<C: Cell> Routines<C> {
-    pub fn new(nest: &Nest, cells: usize) -> Self {
+    pub fn new(nest: &Nest) -> Self {
+        Self {
+            routine: Changing::new(choose),
+            plain: Changing::new(choose),
+            left: Changing::new(0),
+            runs: Changing::new(0),
+            work: Changing::new(0),
+            hits: Changing::new(0),
+            table: OnceCell::new(),
+            trials: Changing::new(if nest.repeats { super::TRIAL } else { 0 }),
+            nest: nest.clone(),
+        }
+    }
+
+    fn choose(&self, cells: usize) {
+        let nest = &self.nest;
         let fits = nest.reach() < cells;
         let plain = if !fits {
             stand_aside
@@ -122,16 +158,9 @@ impl<C: Cell> Routines<C> {
         } else {
             plain
         };
-        Self {
-            routine: Changing::new(routine),
-            plain,
-            left: left.unwrap_or(0),
-            runs: Changing::new(0),
-            work: Changing::new(0),
-            hits: Changing::new(0),
-            table: OnceCell::new(),
-            nest: nest.clone(),
-        }
+        self.routine.set(routine);
+        self.plain.set(plain);
+        self.left.set(left.unwrap_or(0));
     }
 
     /// Runs the loop until its cell is 0, starting with a cell that isn't.
@@ -179,9 +208,9 @@ unsafe fn remember<C: Cell>(
 ) -> usize {
     unsafe {
         let this = all.get_unchecked(nest.id);
-        let first = pointer.wrapping_add_signed(this.left as isize);
+        let first = pointer.wrapping_add_signed(this.left.get() as isize);
         if first > len - LOCAL_CELLS {
-            return (this.plain)(nest, all, cells, len, pointer, shared);
+            return (this.plain.get())(nest, all, cells, len, pointer, shared);
         }
         let block = cells.add(first).cast::<Cells<C>>();
         let before = *block;
@@ -195,8 +224,10 @@ unsafe fn remember<C: Cell>(
             let dull = runs == TRIALS && this.work.get() < TRIALS * WORTH;
             let forgetful = runs == REVIEW && this.hits.get() < REVIEW / 2;
             if dull || forgetful {
-                this.routine.set(this.plain);
-                return (this.plain)(nest, all, cells, len, pointer, shared);
+                this.routine.set(this.plain.get());
+            }
+            if dull || forgetful || runs < TRIALS {
+                return (this.plain.get())(nest, all, cells, len, pointer, shared);
             }
             if runs == REVIEW {
                 this.runs.set(TRIALS);
@@ -218,7 +249,7 @@ unsafe fn remember<C: Cell>(
             this.hits.set(this.hits.get() + 1);
             return pointer;
         }
-        let at = (this.plain)(nest, all, cells, len, pointer, shared);
+        let at = (this.plain.get())(nest, all, cells, len, pointer, shared);
         if at != LEFT {
             shared.memory[hash] = (id, before, *block);
         }
@@ -281,7 +312,7 @@ unsafe fn retrace<C: Cell>(
         if runs == REVIEW {
             this.runs.set(0);
             if this.hits.replace(0) < REVIEW / 8 {
-                this.routine.set(this.plain);
+                this.routine.set(this.plain.get());
             }
         }
         if left == C::default() {
@@ -301,7 +332,7 @@ unsafe fn retrace<C: Cell>(
             }
             return at;
         }
-        (this.plain)(nest, all, cells, len, at, r.shared)
+        (this.plain.get())(nest, all, cells, len, at, r.shared)
     }
 }
 
@@ -323,12 +354,12 @@ unsafe fn count_down<C: Cell>(
         this.work.set(this.work.get().saturating_add(rounds));
         if runs == TRIALS {
             this.routine.set(if this.work.get() < 2 * TRIALS {
-                this.plain
+                this.plain.get()
             } else {
                 look_up
             });
         }
-        (this.plain)(nest, all, cells, len, pointer, shared)
+        (this.plain.get())(nest, all, cells, len, pointer, shared)
     }
 }
 
@@ -345,7 +376,7 @@ unsafe fn look_up<C: Cell>(
         let left = pointer.wrapping_add_signed(nest.window.left as isize);
         let rounds = (*cells.add(pointer)).times(1) as usize;
         if left >= len - nest.window.span as usize || rounds >= 256 {
-            return (this.plain)(nest, all, cells, len, pointer, shared);
+            return (this.plain.get())(nest, all, cells, len, pointer, shared);
         }
         let table = this.table.get_or_init(|| Table::of(nest).unwrap());
         let sums = table.sums.get_unchecked(rounds);
@@ -853,7 +884,9 @@ impl<C: Cell> Runner<'_, '_, C> {
     }
 }
 
-/// Runs a block, and returns where it leaves the pointer.
+/// Runs a block, and returns where it leaves the pointer. Being part of the main
+/// loop makes programs that need the steps a lot up to a fifth faster.
+#[inline(always)]
 pub(super) fn block<C: Cell>(
     block: &Block,
     all: &[Routines<C>],
@@ -1036,46 +1069,83 @@ macro_rules! goes_on {
 
 macro_rules! routines {
     ($([$($item:tt)*])*) => {
-        fn routine<C: Cell>(wanted: u128) -> Option<Routine<C>> {
-            $({
-                const SHAPE: u128 = shape(name!($($item)*));
-                if wanted == SHAPE {
-                    #[allow(unused_assignments, unused_mut, unused_variables)]
-                    unsafe fn run<C: Cell>(
-                        nest: &Nest,
-                        all: &[Routines<C>],
-                        cells: *mut C,
-                        len: usize,
-                        pointer: usize,
-                        shared: &mut Shared<C>,
-                    ) -> usize {
-                        let carried = [0; CARRIED];
-                        let mut r = Runner { items: &nest.items, all, cells, len, pointer, shared, carried, began: 0, ways: [(0, 0); 2], way: (LEFT, 0) };
-                        unsafe {
-                            if !r.fits(nest.window) {
-                                return LEFT;
-                            }
+        const COUNT: usize = [$(name!($($item)*)),*].len();
+        const ORDER: [usize; COUNT] = order(&[$(shape(name!($($item)*))),*]);
+        /// The shapes with a routine of their own, from the lowest number on.
+        static SHAPES: [u128; COUNT] = sort([$(shape(name!($($item)*))),*]);
+
+        impl<C: Cell> Routines<C> {
+            /// The routines for `SHAPES`.
+            const ALL: &[Routine<C>; COUNT] = &sort([$({
+                #[allow(unused_assignments, unused_mut, unused_variables)]
+                unsafe fn run<C: Cell>(
+                    nest: &Nest,
+                    all: &[Routines<C>],
+                    cells: *mut C,
+                    len: usize,
+                    pointer: usize,
+                    shared: &mut Shared<C>,
+                ) -> usize {
+                    let carried = [0; CARRIED];
+                    let mut r = Runner { items: &nest.items, all, cells, len, pointer, shared, carried, began: 0, ways: [(0, 0); 2], way: (LEFT, 0) };
+                    unsafe {
+                        if !r.fits(nest.window) {
+                            return LEFT;
+                        }
+                        let mut i = 0;
+                        before!(r i; $($item)*);
+                        loop {
                             let mut i = 0;
-                            before!(r i; $($item)*);
-                            loop {
+                            work!(r i; $($item)*);
+                            r.pointer = r.pointer.wrapping_add_signed(nest.shift as isize);
+                            let done = !goes_on!(r; $($item)*);
+                            if done || !r.fits(nest.window) {
                                 let mut i = 0;
-                                work!(r i; $($item)*);
-                                r.pointer = r.pointer.wrapping_add_signed(nest.shift as isize);
-                                let done = !goes_on!(r; $($item)*);
-                                if done || !r.fits(nest.window) {
-                                    let mut i = 0;
-                                    after!(r i; $($item)*);
-                                    return if done { r.pointer } else { LEFT };
-                                }
+                                after!(r i; $($item)*);
+                                return if done { r.pointer } else { LEFT };
                             }
                         }
                     }
-                    return Some(run::<C>);
                 }
-            })*
-            None
+                run::<C> as Routine<C>
+            }),*]);
         }
     };
+}
+
+/// Where each shape is in the list below, from the lowest number on.
+const fn order(shapes: &[u128; COUNT]) -> [usize; COUNT] {
+    let mut order = [0; COUNT];
+    let mut count = 0;
+    while count < COUNT {
+        let mut at = count;
+        while at > 0 && shapes[order[at - 1]] > shapes[count] {
+            order[at] = order[at - 1];
+            at -= 1;
+        }
+        assert!(
+            at == 0 || shapes[order[at - 1]] < shapes[count],
+            "a shape is there twice"
+        );
+        order[at] = count;
+        count += 1;
+    }
+    order
+}
+
+const fn sort<T: Copy>(unsorted: [T; COUNT]) -> [T; COUNT] {
+    let mut sorted = unsorted;
+    let mut i = 0;
+    while i < COUNT {
+        sorted[i] = unsorted[ORDER[i]];
+        i += 1;
+    }
+    sorted
+}
+
+fn routine<C: Cell>(shape: u128) -> Option<Routine<C>> {
+    let at = SHAPES.binary_search(&shape).ok()?;
+    Some(Routines::ALL[at])
 }
 
 routines! {
@@ -1271,6 +1341,7 @@ routines! {
     [M Z A]
     [M Z L]
     [M Z M]
+    [M Z S]
     [M Z T]
     [M Z Z]
     [P A A]
@@ -1298,16 +1369,22 @@ routines! {
     [S A A]
     [T S A]
     [X Z A]
+    [Z Z A]
     [Z Z Z]
     [A A A A]
     [A A A L]
     [A A L L]
+    [A A L S]
+    [A A M Z]
+    [A L A L]
     [A L A X]
     [A L C Z]
+    [A L L A]
     [A L L S]
     [A L M Z]
     [A L S A]
     [A L Z A]
+    [A M M Z]
     [A M Z L]
     [A S A U]
     [A S S A]
@@ -1411,6 +1488,7 @@ routines! {
     [K P Z M]
     [K P Z Z]
     [L L M Z]
+    [M A M Z]
     [M A Z L]
     [M A Z Z]
     [M C M Z]
@@ -1447,10 +1525,16 @@ routines! {
     [W A U A]
     [Z C Z Z]
     [Z L L Z]
+    [A A A L L]
+    [A A A S L]
+    [A A L A A]
     [A ( A Z )]
+    [A ( Z A )]
     [A L A X Z]
     [A L L L Z]
     [A Z C Z L]
+    [A Z M Z L]
+    [C Z L C Z]
     [C Z L T A]
     [J K K K A]
     [J K K K C]
@@ -1482,31 +1566,46 @@ routines! {
     [K K P P M]
     [K K P P Z]
     [L A T Z S]
+    [L S A U L]
     [L S M Z X]
+    [M A Z M Z]
     [M C C C Z]
     [M C M Z A]
     [M C Z M Z]
     [M M C Z Z]
+    [M M Z C Z]
+    [M M Z L L]
     [M Z L C Z]
     [M Z L M Z]
+    [S A T S Z]
     [S S Z L S]
+    [W Z U A A]
     [W Z Z U A]
     [Z C C Z Z]
+    [Z C M Z A]
     [Z L L L L]
     [Z M M Z Z]
+    [Z X Z C Z]
     [A A A L C Z]
     [A A A L Z S]
+    [A A A S L A]
     [A A A S Z L]
+    [A A A Z L X]
     [A A ( A Z )]
     [A A L M M Z]
+    [A A L S C Z]
+    [A A S Z U Z]
+    [A ( A Z A )]
     [A ( A Z ) L]
     [A ( A Z Z )]
     [A ( Z A ) A]
+    [A M A M Z A]
     [A M M M Z L]
     [A S S A U S]
     [A S S A U Y]
     [A S S Z U Y]
     [A Z L A C Z]
+    [A Z Z L L A]
     [C M C Z L Z]
     [C Z C Z L L]
     [( M Z Z Z )]
@@ -1536,20 +1635,28 @@ routines! {
     [M M Z L L L]
     [M Z A T S A]
     [M Z L V L Z]
+    [M Z M Z M Z]
+    [S S A U S A]
     [V L A S S L]
     [W Z Z Z U A]
     [Z ( Z Z ) A]
+    [Z M M Z L S]
+    [Z Z A L L A]
     [Z Z Z Z Z Z]
     [A A A A L S L]
     [A A A L S A L]
     [A A A L S A X]
+    [A A C M Z L L]
     [A A ( M A Z )]
     [A A ( M Z A )]
     [A A L Z S A Z]
     [A A S S A U Y]
+    [A ( M Z Z ) A]
     [A ( Z A ) M Z]
     [A ( Z Z ) M Z]
     [A L ( C Z A )]
+    [A L L L L L X]
+    [A S Z A A S Z]
     [J K K K K P A]
     [J K K K K P C]
     [J K K K K P M]
@@ -1576,35 +1683,58 @@ routines! {
     [A A A ( M A Z )]
     [A A A L S M M Z]
     [A A ( C Z A A )]
+    [A L L A A L L A]
     [A L Z L A Z L Z]
     [A S A S Z L L Z]
+    [A Z A A A A L X]
+    [L L L A L Z A A]
     [M M C Z L M Z A]
     [M M Z L M M Z Z]
     [M M Z L X C Z L]
     [M Z L C Z L Z L]
     [M Z L V L Z M Z]
+    [M Z M Z M Z M Z]
+    [S S A Z A U S A]
     [S S Z L Z A S S]
     [A A A A A A A L Z]
     [A ( M M Z Z ) M Z]
     [A L A Z L Z A L Z]
+    [A L L Z Z A L L A]
     [A L Z A L A Z L Z]
     [A L Z L Z A L Z A]
+    [A Z Z L C Z L C Z]
+    [A Z Z L C Z X C Z]
     [M M Z L C M Z C Z]
     [M M Z L M M Z C Z]
     [M Z C Z ( M Z Z )]
+    [M Z M Z ( M A Z )]
     [A A L L L L A A M Z]
     [A L L L L L L L L L]
     [M M Z ( Z A ) A L A]
     [M M Z L M Z L S L S]
     [M Z A ( A Z Z A ) L]
     [L S C Z L ( M Z ) Z L]
+    [M A M A Z ( Z M Z ) Z]
     [M M Z A ( Z Z ) L A A]
+    [Z A Z C ( Z Z ) M A Z]
+    [A ( M Z Z ) A C M Z M Z]
+    [A M M Z A L Z ( A A Z )]
+    [A M M Z ( Z Z ) ( A Z )]
     [M M A A M Z ( Z A ) X A]
     [M M M Z A A ( Z A ) X A]
+    [M M Z L S S S Z U S S Z]
     [A M Z L A L Z A L S Z L S]
+    [A Z Z ( Z C Z ) C Z X C Z]
     [W Z Z Z Z Z Z Z Z Z Z U A]
+    [A L L A A Z Z L L Z Z L L A]
+    [A L L A Z Z A L L Z Z L L A]
+    [A M M Z ( A Z A ) ( Z A Z )]
     [A S S M ( A Z ) C M C Z L L]
+    [A Z Z ( Z C Z ) C Z ( A Z )]
     [C Z Z ( Z Z ) ( C Z Z ) A A]
+    [M M Z A ( A Z A ) ( Z A Z )]
+    [M M Z A ( A Z A ) ( Z Z A )]
     [M Z L A A A L S A L L Z L L]
     [S L S Z T L L L T X L X L T]
+    [Z Z ( Z C Z ) C Z ( A Z ) A]
 }
