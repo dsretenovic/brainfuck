@@ -4,13 +4,13 @@
 
 The ranking depends on the workload. **bropt won 9 of 11 programs**. bfi won Counter and SelfInt. Leaving out Counter puts bropt first at 4.77 seconds versus 5.51 for bfi. These are results for one machine and a suite used during development. Small differences can be timing noise.
 
-Compared with its own 1.0.1 release, bfi produced identical output on **all 12 programs**. The sum of medians fell from 14.84 to 5.54 seconds, a **2.68× speedup**.
+Compared with 1.0.1, bfi 1.1.0 produced identical output on **all 12 programs**. The sum of medians fell from 14.84 to 5.54 seconds, a **2.68× speedup**.
 
 ## Times in milliseconds
 
 Bold marks the lowest median on each matching program. Totals use unrounded times.
 
-| Program | bfi | bfi 1.0.1 | bropt | brust | bfrs | rbf |
+| Program | bfi 1.1.0 | bfi 1.0.1 | bropt | brust | bfrs | rbf |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Collatz | 989.46 | 1,629.39 | **787.19** | 1,371.65 | 1,790.89 | 2,103.96 |
 | Counter | **6.16** | 2,443.71 | 1,395.03 | 2,182.51 | 2,280.25 | 3,668.75 |
@@ -33,7 +33,7 @@ Counter repeatedly revisits a small part of the tape. Once a loop without input 
 
 ## What was measured
 
-The 25 December 2026 benchmark used [12 programs and their inputs from bropt](https://github.com/void-hoge/bropt/tree/5dd8ba8d0b34b7e3bff1a0aced1964c5b7cafcd9/benches) on an Apple M5 Pro with 48 GiB of RAM, macOS 27.3.1 and Rust 1.100.0 for Arm64. The comparison covers four other optimizing Rust interpreters with command-line interfaces. The bfi column reports the development build in this revision. A tool that generates native code at runtime, such as [lukad/rbf](https://github.com/lukad/rbf), is in a different category. Here `rbf` means [slerpyyy/rbf](https://github.com/slerpyyy/rbf).
+The 25 December 2026 benchmark used [12 programs and their inputs from bropt](https://github.com/void-hoge/bropt/tree/5dd8ba8d0b34b7e3bff1a0aced1964c5b7cafcd9/benches) on an Apple M5 Pro with 48 GiB of RAM, macOS 27.3.1 and Rust 1.100.0 for Arm64. The comparison covers four other optimizing Rust interpreters with command-line interfaces. The bfi 1.1.0 column was measured on that release's code just before its version number changed from 1.0.1. A tool that generates native code at runtime, such as [lukad/rbf](https://github.com/lukad/rbf), is in a different category. Here `rbf` means [slerpyyy/rbf](https://github.com/slerpyyy/rbf).
 
 Each number is the median wall time for five new processes after one warm-up. [The runner](run.py) rotates the execution order on each pass. Timing includes startup, parsing, execution and collecting the output through a pipe. Building the binaries and comparing bytes happen outside the timer. Each tool uses its release profile, 8-bit cells and its default optimizations. [bropt](https://github.com/void-hoge/bropt) runs in its default mode, with the optional safety checks off. [Maneren's bfrs](https://github.com/Maneren/brainfuck-rs) gets 65,536 cells instead of its default 256. The runner removes its mandatory timing line before comparing output.
 

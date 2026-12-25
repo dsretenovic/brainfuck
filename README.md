@@ -65,7 +65,7 @@ The exit status is 0 when the program reaches its end, 1 when it can't be read o
 
 ## Performance
 
-On an Apple M5 Pro, the development build of bfi had the **lowest total time among five Rust interpreters** running without a JIT. Across 11 programs with matching output, bfi took 5.52 seconds and bropt took 6.17. bfi won Counter and SelfInt, and bropt won the other nine.
+On an Apple M5 Pro, bfi 1.1.0 had the **lowest total time among five Rust interpreters** running without a JIT. Across 11 programs with matching output, bfi took 5.52 seconds and bropt took 6.17. bfi won Counter and SelfInt, and bropt won the other nine.
 
 [See the timings, how the ranking changes without Counter, and how to reproduce the comparison](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks).
 
