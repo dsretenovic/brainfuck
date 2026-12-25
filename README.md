@@ -6,7 +6,7 @@
 The fastest Brainfuck interpreter, written in Rust.
 ---------------------------------------------------
 
-`bfi` renders Mandelbrot in **0.85 seconds**. A plain C interpreter needs 7.5. It's one small binary for macOS, Linux and Windows.
+`bfi` runs Brainfuck programs in your terminal, on macOS, Linux and Windows. See [how it compares](#performance) with other interpreters.
 
 ## Install
 
@@ -68,18 +68,9 @@ The exit status is 0 when the program reaches its end, 1 when it can't be read o
 
 ## Performance
 
-**12 programs in 3.4 seconds. The next fastest interpreter needs 6.1.**
+`bfi` gets through all the common Brainfuck benchmarks, like Mandelbrot, Collatz, Counter, Factor and Sudoku, in **3.4 seconds** total. The next fastest interpreter takes 6.1 seconds, and a naive one written in C takes 64.5.
 
-| Interpreter | All 12 programs |
-| --- | ---: |
-| **bfi** | **3.4 s** |
-| bropt | 6.1 s |
-| brust | 10.1 s |
-| bfrs | 12.7 s |
-| rbf | 15.2 s |
-| Plain C | 64.5 s |
-
-Measured on an Apple M5 Pro. [See the full benchmarks](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks).
+These times are from an Apple M5 Pro. The [full benchmarks](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks) have every program, every interpreter and the steps to run them yourself.
 
 ## Development
 
