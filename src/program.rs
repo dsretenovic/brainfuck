@@ -560,11 +560,11 @@ impl<'a> Program<'a> {
             .regions
             .partition_point(|region| region.start <= step)
             .checked_sub(1)
+            && step <= self.regions[last].end
         {
             let region = &mut self.regions[last];
             region.ran += u64::from(steps);
-            let length = region.end - region.start;
-            if step <= region.end && !region.worked_out && worth(region.ran, length) {
+            if !region.worked_out && worth(region.ran, region.end - region.start) {
                 self.work_out_region(last);
             }
         }
