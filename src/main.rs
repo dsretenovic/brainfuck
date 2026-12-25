@@ -4,11 +4,11 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use bfi::cli::{self, CliCommand};
-use bfi::console;
-use bfi::machine::{self, Settings, Stop};
-use bfi::program::{Location, Program, Unmatched};
-use bfi::update;
+use turbofuck::cli::{self, CliCommand};
+use turbofuck::console;
+use turbofuck::machine::{self, Settings, Stop};
+use turbofuck::program::{Location, Program, Unmatched};
+use turbofuck::update;
 
 /// How many unmatched brackets are worth listing one by one.
 const LISTED_BRACKETS: usize = 10;
@@ -30,18 +30,18 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             for line in message.lines() {
-                eprintln!("bfi: {line}");
+                eprintln!("turbofuck: {line}");
             }
             ExitCode::FAILURE
         }
     }
 }
 
-/// A bare `bfi` has no program to run, so it shows how to name one. WinGet's
+/// A bare `turbofuck` has no program to run, so it shows how to name one. WinGet's
 /// validation starts every new version this way and expects it to succeed.
 fn print_help_without_program() -> Result<(), String> {
     cli::write_styled(io::stdout(), &cli::help(), false).map_err(|error| error.to_string())?;
-    print("\nTo run a program, name its file: bfi program.bf\n")
+    print("\nTo run a program, name its file: turbofuck program.bf\n")
 }
 
 fn print(text: &str) -> Result<(), String> {

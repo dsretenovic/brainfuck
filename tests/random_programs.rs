@@ -4,8 +4,8 @@
 
 use std::num::NonZeroUsize;
 
-use bfi::machine::{self, CellSize, Eof, Settings, Stop};
-use bfi::program::Program;
+use turbofuck::machine::{self, CellSize, Eof, Settings, Stop};
+use turbofuck::program::Program;
 
 const PROGRAMS: usize = 20_000;
 /// Many random programs never end. This is how many commands each may run.

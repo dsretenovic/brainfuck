@@ -5,7 +5,7 @@ import statistics
 from pathlib import Path
 
 HERE = Path(__file__).parent
-SHOWN = ["bfi", "bropt", "brust", "bfrs"]  # bfi and the three with the lowest totals after it.
+SHOWN = ["turbofuck", "bropt", "brust", "bfrs"]  # turbofuck and the three with the lowest totals after it.
 THEMES = {
     "light": {
         "bars": ["#f47230", "#525252", "#868686", "#b6b6b6"],
@@ -57,19 +57,19 @@ def draw(times, theme):
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {HEIGHT}" role="img" '
         'font-family="system-ui, -apple-system, \'Segoe UI\', sans-serif">',
-        "<title>Time per benchmark. bfi has the shortest bar in every group.</title>",
+        "<title>Time per benchmark. turbofuck has the shortest bar in every group.</title>",
         text(0, 18, "Time per benchmark, lower is better", "ink", 16, weight=600),
         text(
             0, 39,
-            "bfi and the next three fastest Rust interpreters. Each group is scaled to its slowest, "
-            "and the time under each name is bfi’s.",
+            "turbofuck and the next three fastest Rust interpreters. Each group is scaled to its slowest, "
+            "and the time under each name is turbofuck’s.",
             size=13,
         ),
     ]
     x = 0
     for name, color in zip(SHOWN, theme["bars"]):
         parts.append(f'<rect x="{x}" y="55" width="11" height="11" rx="2" fill="{color}"/>')
-        parts.append(text(x + 17, 65, name, "ink" if name == "bfi" else "muted", 13, weight=600 if name == "bfi" else 400))
+        parts.append(text(x + 17, 65, name, "ink" if name == "turbofuck" else "muted", 13, weight=600 if name == "turbofuck" else 400))
         x += 37 + 8 * len(name)
     for percent in range(0, 101, 25):
         y = base - height * percent / 100
@@ -77,7 +77,7 @@ def draw(times, theme):
         parts.append(text(LEFT - 8, y + 4, f"{percent}%", anchor="end"))
 
     # The closest races come first.
-    order = sorted(times, key=lambda program: times[program]["bfi"] / max(times[program].values()), reverse=True)
+    order = sorted(times, key=lambda program: times[program]["turbofuck"] / max(times[program].values()), reverse=True)
     for index, program in enumerate(order):
         center = LEFT + slot * (index + 0.5)
         slowest = max(times[program].values())
@@ -85,7 +85,7 @@ def draw(times, theme):
             # Two pixels keep the shortest bars visible.
             size = max(2, height * times[program][name] / slowest)
             parts.append(column(center - group / 2 + place * (BAR + GAP), base - size, base, theme["bars"][place]))
-        own = times[program]["bfi"]
+        own = times[program]["turbofuck"]
         parts.append(text(center, base + 20, program, "ink", anchor="middle"))
         parts.append(text(center, base + 37, f"{own:.0f} ms" if own >= 10 else f"{own:.1f} ms", anchor="middle"))
     return "\n".join([*parts, "</svg>"]) + "\n"

@@ -1,21 +1,21 @@
 [package]
-name = "brainfuck-bfi"
+name = "turbofuck"
 version = "1.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "The fastest Brainfuck interpreter, written in Rust"
 license = "MIT"
-repository = "https://github.com/dsretenovic/brainfuck"
+repository = "https://github.com/dsretenovic/turbofuck"
 readme = "README.md"
 keywords = ["brainfuck", "interpreter", "esolang", "cli"]
 categories = ["command-line-utilities", "compilers"]
 exclude = [".github/", ".githooks/", ".gitattributes", ".gitignore", "AGENTS.md", "CLAUDE.md", "tests/"]
 
 [lib]
-name = "bfi"
+name = "turbofuck"
 
 [[bin]]
-name = "bfi"
+name = "turbofuck"
 path = "src/main.rs"
 
 [dependencies]

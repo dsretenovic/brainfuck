@@ -5,8 +5,8 @@ use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 
-use bfi::machine::{self, CellSize, Eof, Settings, Stop};
-use bfi::program::Program;
+use turbofuck::machine::{self, CellSize, Eof, Settings, Stop};
+use turbofuck::program::Program;
 
 const SIZES: [CellSize; 3] = [CellSize::Bits8, CellSize::Bits16, CellSize::Bits32];
 
@@ -28,7 +28,7 @@ fn output(source: &str, input: &[u8], settings: &Settings) -> Vec<u8> {
     output
 }
 
-/// What a program without input prints with bfi's defaults.
+/// What a program without input prints with turbofuck's defaults.
 fn prints(source: &str) -> Vec<u8> {
     output(source, b"", &Settings::default())
 }

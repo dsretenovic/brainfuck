@@ -1,4 +1,4 @@
-//! The parts of the `bfi` command, split up for its tests. Only the command has
+//! The parts of the `turbofuck` command, split up for its tests. Only the command has
 //! promises to keep: these modules can change in any release.
 
 pub mod cli;

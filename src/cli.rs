@@ -23,7 +23,7 @@ use clap::{Arg, Command, CommandFactory, FromArgMatches, Parser, Subcommand, Val
 
 use crate::machine::{CellSize, DEFAULT_TAPE, Eof, Settings};
 
-/// The repo's GitHub description as a sentence: bfi's help and its repo
+/// The repo's GitHub description as a sentence: turbofuck's help and its repo
 /// describe it in the same words.
 pub const DESCRIPTION: &str = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
 
@@ -31,9 +31,12 @@ pub const DESCRIPTION: &str = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
 const LONGEST_TAPE: usize = 1_000_000_000;
 
 const EXAMPLES: [(&str, &str); 3] = [
-    ("bfi program.bf", "Run a program"),
-    ("bfi program.bf < input.txt", "Give it a file as input"),
-    ("bfi --eof -1 program.bf", "Follow another convention"),
+    ("turbofuck program.bf", "Run a program"),
+    (
+        "turbofuck program.bf < input.txt",
+        "Give it a file as input",
+    ),
+    ("turbofuck --eof -1 program.bf", "Follow another convention"),
 ];
 
 // Python 3.14 argparse's palette. Inside the usage line, values lose the bold.
@@ -45,7 +48,7 @@ const LONG: Style = AnsiColor::Cyan.on_default().bold();
 const VALUE: Style = AnsiColor::Yellow.on_default().bold();
 const USAGE_VALUE: Style = AnsiColor::Yellow.on_default();
 
-/// What the command line asks bfi to do.
+/// What the command line asks turbofuck to do.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CliCommand {
     /// Run the program in this file, where `-` is standard input.
@@ -56,7 +59,7 @@ pub enum CliCommand {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "bfi",
+    name = "turbofuck",
     version,
     about = DESCRIPTION,
     args_conflicts_with_subcommands = true,
@@ -94,7 +97,7 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Subcommands {
-    /// Update bfi to the latest release
+    /// Update turbofuck to the latest release
     #[command(alias = "upgrade")]
     Update,
     /// Print the version
@@ -145,7 +148,7 @@ fn clap_styles() -> Styles {
         .placeholder(USAGE_VALUE)
 }
 
-/// bfi's command line, with every command's help drawn by [`render_help`].
+/// turbofuck's command line, with every command's help drawn by [`render_help`].
 fn command() -> Command {
     let mut command = Arguments::command();
     // Building adds clap's `-h`/`--help`, `-V`/`--version` and `help` command,
@@ -166,7 +169,7 @@ fn command() -> Command {
     command
 }
 
-/// bfi's help, as `bfi --help` prints it.
+/// turbofuck's help, as `turbofuck --help` prints it.
 pub fn help() -> StyledStr {
     command().render_help()
 }
@@ -186,7 +189,7 @@ where
         !(options && argument == "--no-color")
     });
     let mut matches = command()
-        .try_get_matches_from(std::iter::once("bfi".into()).chain(args))
+        .try_get_matches_from(std::iter::once("turbofuck".into()).chain(args))
         .map_err(name_extra_argument)?;
     let arguments = Arguments::from_arg_matches_mut(&mut matches)?;
     Ok(match (arguments.command, arguments.file) {
@@ -266,9 +269,9 @@ pub fn write_styled(
     }
 }
 
-/// The line `bfi version` prints, as `bfi --version` does.
+/// The line `turbofuck version` prints, as `turbofuck --version` does.
 pub fn version_text() -> &'static str {
-    concat!("bfi ", env!("CARGO_PKG_VERSION"))
+    concat!("turbofuck ", env!("CARGO_PKG_VERSION"))
 }
 
 /// Draws a command's help in clap's layout and argparse's colors.
@@ -307,7 +310,7 @@ fn render_help(command: &Command, examples: bool) -> StyledStr {
         .collect();
     write_section(&mut help, "Arguments", &arguments);
 
-    // In the order clap keeps them: bfi's own options, then help and version.
+    // In the order clap keeps them: turbofuck's own options, then help and version.
     let options: Vec<Row> = command
         .get_arguments()
         .filter(|arg| !arg.is_positional())
@@ -465,10 +468,10 @@ mod tests {
     fn help_lists_everything_once() {
         let help = help().to_string();
         assert!(help.starts_with(&format!(
-            "{DESCRIPTION}\n\nUsage: bfi [OPTIONS] <FILE>\n       bfi <COMMAND>\n"
+            "{DESCRIPTION}\n\nUsage: turbofuck [OPTIONS] <FILE>\n       turbofuck <COMMAND>\n"
         )));
         for line in [
-            "  update   Update bfi to the latest release",
+            "  update   Update turbofuck to the latest release",
             "  version  Print the version",
             "  <FILE>  Program to run, or - to read it from standard input",
             "      --eof <VALUE>       Cell value at the end of input: 0, -1 or unchanged [default: 0]",
@@ -490,7 +493,7 @@ mod tests {
         let help = help().ansi().to_string();
         for (style, text) in [
             (HEADING, "Usage:"),
-            (PROGRAM, "bfi"),
+            (PROGRAM, "turbofuck"),
             (USAGE_VALUE, "[OPTIONS]"),
             (HEADING, "Commands:"),
             (COMMAND, "update"),
