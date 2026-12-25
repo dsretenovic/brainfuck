@@ -15,7 +15,7 @@ import run
 
 
 class RosterTests(unittest.TestCase):
-    def test_all_versions_and_only_the_six_regular_competitors(self):
+    def test_all_versions_and_only_the_seven_regular_competitors(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "releases").mkdir()
@@ -32,8 +32,9 @@ class RosterTests(unittest.TestCase):
             self.assertEqual(list(commands), [
                 "turbofuck", "turbofuck-1.0.0", "turbofuck-1.0.1", "turbofuck-1.1.0", "turbofuck-1.2.0",
                 "turbofuck-2.1.0", "turbofuck-2.10.0",
-                "naive-c", "bropt", "brust", "bfrs", "rbf", "bfit", "mdl",
+                "naive-c", "tritium", "bropt", "brust", "bfrs", "rbf", "bfit", "mdl",
             ])
+            self.assertEqual(commands["tritium"], [root / "tritium/tritium/bfi", "-r", "-b", "-z"])
             self.assertEqual(commands["bfrs"], [root / "maneren/target/release/bfrs", "-m", "65536"])
             self.assertEqual(commands["rbf"], [root / "slerpyyy/target/release/rbf"])
 

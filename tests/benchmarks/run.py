@@ -13,6 +13,8 @@ from pathlib import Path
 
 REFERENCE = "turbofuck-1.0.1"
 COMPETITORS = {
+    # Its interpreter, with 8-bit cells and 0 at the end of input.
+    "tritium": ["tritium/tritium/bfi", "-r", "-b", "-z"],
     "bropt": ["bropt/target/release/bropt"],
     "brust": ["brust/target/release/brust"],
     "bfrs": ["maneren/target/release/bfrs", "-m", "65536"],
