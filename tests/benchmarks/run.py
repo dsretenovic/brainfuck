@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 
-REFERENCE = "bfi-1.0.1"
+REFERENCE = "turbofuck-1.0.1"
 COMPETITORS = {
     "bropt": ["bropt/target/release/bropt"],
     "brust": ["brust/target/release/brust"],
@@ -24,17 +24,17 @@ COMPETITORS = {
 
 def commands_for(root):
     releases = root / "releases"
-    # turbofuck was called bfi before 2.0.0.
-    names = {"bfi-1.0.0", "bfi-1.0.1", "bfi-1.1.0"}
-    for path in releases.glob("*"):
-        if re.fullmatch(r"(bfi|turbofuck)-\d+\.\d+\.\d+", path.name):
-            names.add(path.name)
+    versions = {"1.0.0", "1.0.1", "1.1.0"}
+    for path in releases.glob("turbofuck-*"):
+        if match := re.fullmatch(r"turbofuck-(\d+\.\d+\.\d+)", path.name):
+            versions.add(match[1])
 
     commands = {"turbofuck": [root / "candidate"]}
-    for name in sorted(names, key=lambda n: tuple(map(int, n.split("-")[1].split(".")))):
+    for version in sorted(versions, key=lambda v: tuple(map(int, v.split(".")))):
+        name = f"turbofuck-{version}"
         binary = releases / name
         reported = subprocess.check_output([binary, "--version"], text=True).strip()
-        if reported != name.replace("-", " "):
+        if reported.split()[-1:] != [version]:
             raise RuntimeError(f"{binary} reported {reported!r}")
         commands[name] = [binary]
     commands["naive-c"] = [root / "naive-c/naive"]

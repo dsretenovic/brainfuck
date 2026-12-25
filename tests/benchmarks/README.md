@@ -2,7 +2,7 @@
 
 **turbofuck was the fastest of seven Rust interpreters on all 12 programs.** On an Apple M5 Pro, the sum of its median times was **3.41 seconds**. The runner-up, bropt, took **6.12 seconds**. Excluding Counter, turbofuck still led with 3.40 seconds against bropt’s 4.72 seconds.
 
-We tested the interpreter released in [1.2.0](https://github.com/dsretenovic/turbofuck/releases/tag/v1.2.0), when turbofuck was still called `bfi`. All seven interpreters ran without a JIT. We used this suite during development. Different workloads or hardware can change the ranking.
+We tested the interpreter released in [2.0.0](https://github.com/dsretenovic/turbofuck/releases/tag/v2.0.0), which is the same as in 1.2.0. All seven interpreters ran without a JIT. We used this suite during development. Different workloads or hardware can change the ranking.
 
 [Raw samples in nanoseconds](results.csv) · [Previous releases and C](#previous-releases-and-c) · [Method](#method) · [Run the benchmarks](#run-the-benchmarks)
 
@@ -38,9 +38,9 @@ Each row shows median wall time in milliseconds. **Bold** marks the fastest inte
 
 ## Previous releases and C
 
-1.2.0 matched all three earlier releases and the plain C interpreter byte for byte on every program. It ran faster on each one, cutting the total time by **37.5%** compared with 1.1.0. Times are in milliseconds.
+2.0.0 matched 1.1.0, 1.0.1, 1.0.0 and the plain C interpreter byte for byte on every program. It ran faster on each one, cutting the total time by **37.5%** compared with 1.1.0. Times are in milliseconds.
 
-| Program | turbofuck 1.2.0 | 1.1.0 | 1.0.1 | 1.0.0 | Naïve C |
+| Program | turbofuck 2.0.0 | 1.1.0 | 1.0.1 | 1.0.0 | Naïve C |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Collatz | **735.72** | 1,007.76 | 1,643.89 | 1,644.31 | 3,116.10 |
 | Counter | **4.78** | 6.47 | 2,424.12 | 2,416.95 | 3,968.81 |
@@ -56,7 +56,7 @@ Each row shows median wall time in milliseconds. **Bold** marks the fastest inte
 | awib-0.4 | **12.60** | 18.04 | 17.82 | 17.89 | 106.32 |
 | Total | **3,407.45** | 5,451.59 | 14,743.23 | 14,710.70 | 64,455.89 |
 
-In the earlier [five-interpreter comparison](https://github.com/dsretenovic/turbofuck/blob/6dd7aa6d220774c0c132cc6ffaadfdef9d9a69c5/tests/benchmarks/README.md), 1.1.0 won three programs. We kept those [original samples](results-1.1.0.csv) and timed 1.1.0 again alongside 1.2.0 for the table above.
+In the earlier [five-interpreter comparison](https://github.com/dsretenovic/turbofuck/blob/6dd7aa6d220774c0c132cc6ffaadfdef9d9a69c5/tests/benchmarks/README.md), 1.1.0 won three programs. We kept those [original samples](results-1.1.0.csv) and timed 1.1.0 again alongside 2.0.0 for the table above.
 
 ## How turbofuck speeds up loops
 
@@ -87,22 +87,27 @@ The runner checks that output is stable across repetitions. It requires turbofuc
 
 ## Run the benchmarks
 
-Run the following from the root of a clone with the release tags available. You need macOS or Linux, Git, Cargo, a C compiler, curl, tar and Python 3.9 or newer. These commands build 1.2.0 and the three earlier releases in a temporary directory. To try your own revision, change `revision`, and from 2.0.0 on also change `bfi` to `turbofuck` in the lines that build it. The runner also picks up any additional `releases/bfi-X.Y.Z` or `releases/turbofuck-X.Y.Z` binaries and checks their versions.
+Run the following from the root of a clone with the release tags available. You need macOS or Linux, Git, Cargo, a C compiler, curl, tar and Python 3.9 or newer. These commands build 2.0.0 and the three releases it's compared with in a temporary directory. To try your own revision, change `revision`. The runner also picks up any additional `releases/turbofuck-X.Y.Z` binaries and checks their versions.
 
 ```sh
 bench=$(mktemp -d)
 mkdir -p "$bench/releases" "$bench/naive-c" "$bench/exploratory"
-revision=v1.2.0
-for tag in v1.0.0 v1.0.1 v1.1.0; do
-    mkdir "$bench/$tag"
-    git archive "$tag" | tar -x -C "$bench/$tag"
-    (cd "$bench/$tag" && cargo build --release --locked --bin bfi)
-    cp "$bench/$tag/target/release/bfi" "$bench/releases/bfi-${tag#v}"
+revision=v2.0.0
+
+# Builds a revision and copies its program, whatever its file is called.
+build_revision() (
+    set -eu
+    mkdir "$bench/$2"
+    git archive "$1" | tar -x -C "$bench/$2"
+    cd "$bench/$2"
+    cargo build --release --locked
+    find target/release -maxdepth 1 -type f -perm -u+x -exec cp {} "$bench/$3" \;
+)
+
+for version in 1.0.0 1.0.1 1.1.0; do
+    build_revision "v$version" "v$version" "releases/turbofuck-$version"
 done
-mkdir "$bench/source"
-git archive "$revision" | tar -x -C "$bench/source"
-(cd "$bench/source" && cargo build --release --locked --bin bfi)
-cp "$bench/source/target/release/bfi" "$bench/candidate"
+build_revision "$revision" source candidate
 cc -O3 -std=c11 "$bench/source/tests/benchmarks/naive.c" -o "$bench/naive-c/naive"
 
 build_interpreter() (

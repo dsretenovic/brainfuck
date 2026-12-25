@@ -18,7 +18,7 @@ const INSTALLER_PS1: &str =
 const WINGET_MANIFESTS: &str = "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/d/dsretenovic/turbofuck";
 /// The folder WinGet keeps turbofuck in, for one user, for the whole machine or
 /// under a root set in its settings. Those roots can be anywhere.
-const WINGET_FOLDER: &str = "dsretenovic.brainfuck_Microsoft.Winget.Source_8wekyb3d8bbwe";
+const WINGET_FOLDER: &str = "dsretenovic.turbofuck_Microsoft.Winget.Source_8wekyb3d8bbwe";
 const TIMEOUT_SECONDS: &str = "10";
 
 /// How turbofuck was installed.
