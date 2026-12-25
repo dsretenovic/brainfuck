@@ -47,14 +47,27 @@ def compare(program, commands, rounds, writer):
     reference = outputs["baseline"]
     if outputs["bfi"] != reference:
         raise RuntimeError(f"bfi output changed on {program.name}")
+    if program.name == "Long.b" and reference != b"\xca":
+        raise RuntimeError(f"Unexpected baseline output on Long.b: {reference[:32]!r}")
+
+    eligible = True
     for name, samples in times.items():
-        status = "match" if outputs[name] == reference else "different"
+        output = outputs[name]
+        status = "match" if output == reference else "different"
         writer.writerow([program.stem, name, status, *samples])
+        if output == reference:
+            continue
+        # Long writes cell value 202 once. These CLIs encode it as U+00CA.
+        if program.name == "Long.b" and name in {"bropt", "brust"} and output == b"\xc3\x8a":
+            print(f"Long.b: {name} wrote UTF-8 C3 8A for CA (accepted)", file=sys.stderr)
+        else:
+            print(
+                f"Excluding {program.name}: {name} {output[:32]!r} vs {reference[:32]!r}",
+                file=sys.stderr,
+            )
+            eligible = False
     sys.stdout.flush()
-    if any(output != reference for output in outputs.values()):
-        for name, output in outputs.items():
-            if output != reference:
-                print(f"{program.name}: {name} {output[:32]!r} vs {reference[:32]!r}", file=sys.stderr)
+    if not eligible:
         return None
     return {name: statistics.median(samples) / 1e9 for name, samples in times.items()}
 
