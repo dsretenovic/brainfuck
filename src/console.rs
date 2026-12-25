@@ -123,11 +123,23 @@ impl<W: Write> Write for Lines<W> {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        for &byte in bytes {
+        if let &[byte] = bytes {
             self.line.push(byte);
-            if byte == b'\n' || self.line.len() == Self::LONGEST {
+            if byte == b'\n' || self.line.len() >= Self::LONGEST {
                 self.pass_on()?;
             }
+            return Ok(());
+        }
+        // Several lines go out together.
+        let end = bytes.iter().rposition(|&byte| byte == b'\n');
+        let (lines, rest) = bytes.split_at(end.map_or(0, |end| end + 1));
+        if !lines.is_empty() {
+            self.line.extend_from_slice(lines);
+            self.pass_on()?;
+        }
+        self.line.extend_from_slice(rest);
+        if self.line.len() >= Self::LONGEST {
+            self.pass_on()?;
         }
         Ok(())
     }

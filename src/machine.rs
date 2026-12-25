@@ -2,6 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroUsize;
+use std::time::{Duration, Instant};
 
 use crate::program::nest::Nest;
 use crate::program::{Action, Program, Step, Transfer};
@@ -98,6 +99,7 @@ fn execute<C: Cell>(
     if limit == 0 {
         program.work_out();
     }
+    let mut output = Early::new(output);
     loop {
         let new = program.nests[nests.len()..].iter();
         nests.extend(new.map(nest::Routines::new));
@@ -106,7 +108,13 @@ fn execute<C: Cell>(
             program,
             eof: settings.eof,
             input: &mut input,
-            output,
+            // Without routines no step takes long.
+            output: if nests.is_empty() && limit > 0 {
+                &mut output
+            } else {
+                output.pass_on().map_err(Stop::Output)?;
+                &mut *output.output
+            },
             tape: &mut tape,
             nests: &nests,
             shared: &mut shared,
@@ -115,17 +123,72 @@ fn execute<C: Cell>(
         if limit == 0 {
             return run.steps::<TO_THE_END>(place).map(|_| ());
         }
-        place = run.steps::<SOME>(Place {
+        let ran = run.steps::<SOME>(Place {
             left: limit,
             ..place
-        })?;
-        if place.left > 0 {
+        });
+        let goes_on = matches!(ran, Ok(Place { left: 0, .. }));
+        if !goes_on || output.is_due() {
+            output.pass_on().map_err(Stop::Output)?;
+        }
+        place = ran?;
+        if !goes_on {
             return Ok(());
         }
         memory = shared.memory;
         if program.has_run(place.step) {
             limit = 0;
         }
+    }
+}
+
+/// Collects what a program prints at first. Many programs end so soon that
+/// passing on each line would take longer than everything else they do.
+struct Early<'a> {
+    bytes: Vec<u8>,
+    /// When some of them were first seen waiting.
+    since: Option<Instant>,
+    output: &'a mut dyn Write,
+}
+
+impl<'a> Early<'a> {
+    /// Nobody notices that output comes this much later.
+    const LONGEST: Duration = Duration::from_millis(2);
+
+    fn new(output: &'a mut dyn Write) -> Self {
+        Self {
+            bytes: Vec::new(),
+            since: None,
+            output,
+        }
+    }
+
+    /// Whether the output has waited long enough.
+    fn is_due(&mut self) -> bool {
+        !self.bytes.is_empty()
+            && self.since.get_or_insert_with(Instant::now).elapsed() >= Self::LONGEST
+    }
+
+    fn pass_on(&mut self) -> io::Result<()> {
+        self.since = None;
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        let written = self.output.write_all(&self.bytes);
+        self.bytes.clear();
+        written
+    }
+}
+
+impl Write for Early<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pass_on()?;
+        self.output.flush()
     }
 }
 
@@ -154,7 +217,7 @@ fn experiment<C: Cell>(
     let mut run = Run {
         program,
         eof: Eof::Zero,
-        input: &mut Input::new(&mut nothing),
+        input: &mut Input::none(&mut nothing),
         output: &mut io::sink(),
         tape: &mut Tape {
             cells: cells.to_vec(),
@@ -783,6 +846,14 @@ impl<'a> Input<'a> {
         Self {
             reader: BufReader::new(input),
             ended: false,
+        }
+    }
+
+    /// Input for steps that don't read any.
+    fn none(input: &'a mut dyn Read) -> Self {
+        Self {
+            reader: BufReader::with_capacity(0, input),
+            ended: true,
         }
     }
 

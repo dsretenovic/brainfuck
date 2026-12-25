@@ -240,6 +240,10 @@ impl Default for Patience {
     }
 }
 
+/// How many steps' worth of time it takes to work out even the smallest loop:
+/// that code has to be loaded first.
+const FIRST: u64 = 512;
+
 /// An outermost loop without input or output. It's worked out together with
 /// all loops in it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -524,7 +528,7 @@ impl<'a> Program<'a> {
     /// or even everything. Returns whether nothing is left to work out.
     pub(crate) fn has_run(&mut self, step: usize) -> bool {
         let Patience { steps, times } = self.patience;
-        let worth = |ran: u64, length: usize| ran >= length as u64 * u64::from(times);
+        let worth = |ran: u64, length: usize| ran >= (length as u64 + FIRST) * u64::from(times);
         self.ran += u64::from(steps);
         if worth(self.ran, self.steps.len()) {
             self.work_out();

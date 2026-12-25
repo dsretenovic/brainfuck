@@ -225,6 +225,8 @@ unsafe fn remember<C: Cell>(
             let forgetful = runs == REVIEW && this.hits.get() < REVIEW / 2;
             if dull || forgetful {
                 this.routine.set(this.plain.get());
+            }
+            if dull || forgetful || runs < TRIALS {
                 return (this.plain.get())(nest, all, cells, len, pointer, shared);
             }
             if runs == REVIEW {
