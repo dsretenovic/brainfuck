@@ -10,7 +10,7 @@ use std::process::{Output, Stdio};
 use common::{bfi, command};
 
 const FIXTURE: &str = "tests/fixtures/2020-post.bf";
-const DESCRIPTION: &str = "The fastest of seven Rust Brainfuck interpreters on all 12 benchmarks.";
+const DESCRIPTION: &str = "The fastest Brainfuck interpreter, written in Rust.";
 
 /// A folder for the files of one test.
 fn folder(name: &str) -> PathBuf {
