@@ -1,12 +1,29 @@
 //! The program's input and output.
 //!
-//! Both are raw bytes. Only a person at a terminal gets anything else: output
-//! as soon as the program prints it and, on Windows, the two conversions its
-//! console needs.
+//! Both are raw bytes. Only a Windows console gets anything else: the two
+//! conversions it needs.
 
-use std::io::{self, BufWriter, IsTerminal, Read, Write};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::io::{self, IsTerminal, Read, Write};
+
+// Setting a timer takes numbers and a layout that depend on the system, so
+// systems that turbofuck isn't released for get the thread too.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[path = "console/timer.rs"]
+mod blocks;
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+#[path = "console/worker.rs"]
+mod blocks;
+/// The version for other systems, so its tests run on these as well.
+#[cfg(all(test, unix))]
+mod worker;
+
+use blocks::Blocks;
 
 /// Standard input, as the program reads it.
 pub fn input() -> Box<dyn Read> {
@@ -18,8 +35,8 @@ pub fn input() -> Box<dyn Read> {
     }
 }
 
-/// A terminal sees each byte immediately. On a pipe or file, group short
-/// lines into blocks, still flushing before input, on exit and on errors.
+/// Groups what the program prints into blocks, which still go out before
+/// input, on exit and on errors. Only a terminal gets unfinished lines too.
 pub fn output() -> Box<dyn Write> {
     let stdout = stdout();
     if !stdout.is_terminal() {
@@ -27,7 +44,7 @@ pub fn output() -> Box<dyn Write> {
     } else if cfg!(windows) {
         Box::new(Text::new(Immediate(stdout)))
     } else {
-        Box::new(Immediate(stdout))
+        Box::new(Blocks::new(stdout))
     }
 }
 
@@ -150,115 +167,6 @@ impl<W: Write> Write for Lines<W> {
     }
 }
 
-/// `Lines` delivers whole lines here. A program may spend hours on
-/// its next line, so even a partial block has to reach the reader promptly.
-struct Blocks<W: Write> {
-    /// Where the first lines go, one by one.
-    direct: Option<W>,
-    /// How many more of them there can be.
-    left: u32,
-    shared: Option<Shared<W>>,
-}
-
-/// A block that a worker writes when the program doesn't fill it soon.
-struct Shared<W: Write> {
-    state: Arc<Mutex<io::Result<BufWriter<W>>>>,
-    /// Tells the worker that there's something to write.
-    ready: Option<mpsc::SyncSender<()>>,
-}
-
-impl<W: Write> Blocks<W> {
-    /// Starting the worker takes as long as writing about this many lines, and
-    /// many programs print fewer.
-    const DIRECT: u32 = 32;
-
-    fn new(output: W) -> Self {
-        Self {
-            direct: Some(output),
-            left: Self::DIRECT,
-            shared: None,
-        }
-    }
-}
-
-impl<W: Write + Send + 'static> Shared<W> {
-    fn new(output: W) -> Self {
-        let state = Arc::new(Mutex::new(Ok(BufWriter::new(output))));
-        let shared = Arc::clone(&state);
-        // Sleep only when there is output. Dropping the sender ends the
-        // worker. The final flush in machine::run is synchronous.
-        let (ready, timer) = mpsc::sync_channel(1);
-        let worker = std::thread::Builder::new().spawn(move || {
-            while timer.recv().is_ok() {
-                std::thread::sleep(Duration::from_millis(10));
-                let mut state = shared.lock().unwrap();
-                let Ok(buffer) = &mut *state else { break };
-                if !buffer.buffer().is_empty()
-                    && let Err(error) = buffer.flush()
-                {
-                    *state = Err(error);
-                    break;
-                }
-            }
-        });
-        let ready = worker.is_ok().then_some(ready);
-        Self { state, ready }
-    }
-}
-
-impl<W: Write> Shared<W> {
-    fn with_buffer<T>(&self, f: impl FnOnce(&mut BufWriter<W>) -> io::Result<T>) -> io::Result<T> {
-        let mut state = self.state.lock().unwrap();
-        match &mut *state {
-            Ok(buffer) => f(buffer),
-            Err(error) => {
-                let kind = error.kind();
-                Err(std::mem::replace(error, io::Error::from(kind)))
-            }
-        }
-    }
-
-    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.with_buffer(|buffer| {
-            let empty = buffer.buffer().is_empty();
-            let count = buffer.write(bytes)?;
-            match &self.ready {
-                // An outstanding notification covers the new bytes too.
-                Some(ready) if empty && !buffer.buffer().is_empty() => drop(ready.try_send(())),
-                Some(_) => {}
-                None => buffer.flush()?,
-            }
-            Ok(count)
-        })
-    }
-}
-
-impl<W: Write + Send + 'static> Write for Blocks<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.left == 0
-            && let Some(output) = self.direct.take()
-        {
-            self.shared = Some(Shared::new(output));
-        }
-        match (&mut self.direct, &self.shared) {
-            (Some(output), _) => {
-                self.left -= 1;
-                output.write(bytes)
-            }
-            (None, Some(shared)) => shared.write(bytes),
-            (None, None) => unreachable!("the output is in one of them"),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match (&mut self.direct, &self.shared) {
-            (Some(output), _) => output.flush(),
-            (None, Some(shared)) => shared.with_buffer(Write::flush),
-            (None, None) => unreachable!("the output is in one of them"),
-        }
-    }
-}
-
 /// Shows every write at once. Some programs take minutes over a line.
 struct Immediate<W>(W);
 
@@ -341,52 +249,6 @@ impl<W: Write> Write for Text<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct Pipe(mpsc::Sender<Vec<u8>>);
-
-    impl Write for Pipe {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0
-                .send(bytes.to_vec())
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn complete_lines_reach_the_reader_even_if_the_program_pauses() {
-        let (sender, reader) = mpsc::channel();
-        let next = || reader.recv_timeout(Duration::from_secs(5)).unwrap();
-        let mut output = Lines::new(Blocks::new(Pipe(sender)));
-        // The first lines go out one by one, later ones when the worker wakes.
-        for _ in 0..Blocks::<Pipe>::DIRECT {
-            output.write_all(b"ready\nmo").unwrap();
-            assert_eq!(next(), b"ready\n");
-            output.write_all(b"re\n").unwrap();
-            assert_eq!(next(), b"more\n");
-        }
-        output.write_all(b"unfinished").unwrap();
-        output.flush().unwrap();
-        assert_eq!(next(), b"unfinished");
-    }
-
-    #[test]
-    fn a_reader_that_left_is_noticed_with_and_without_the_worker() {
-        for lines in [0, Blocks::<Pipe>::DIRECT] {
-            let (sender, reader) = mpsc::channel();
-            let mut output = Blocks::new(Pipe(sender));
-            for _ in 0..lines {
-                output.write_all(b"line\n").unwrap();
-            }
-            drop(reader);
-            let stopped = output.write_all(b"closed\n").and_then(|()| output.flush());
-            assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        }
-    }
 
     /// What a console shows for these writes, one after the other.
     fn shown(writes: &[&[u8]]) -> String {

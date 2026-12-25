@@ -37,6 +37,9 @@ pub enum Action {
     Scan { end: u32, change: u32 },
     /// Find a zero, change it, then search in the opposite direction.
     ReturnScan { turn: u32, change: u32 },
+    /// `[` of a loop like `[-<+]`. Each round takes back from a cell what the
+    /// next one adds to it, so the loop looks for a cell that holds just that.
+    Hunt { end: u32, plus: u32 },
     /// A transfer to just one cell, such as `[->+<]`.
     Move { end: u32, to: i32 },
     /// A transfer that adds the source to two different cells.
@@ -224,7 +227,7 @@ pub(crate) const LOCAL_CELLS: usize = 8;
 /// How long to wait before working out loops.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Patience {
-    /// How many steps to run before looking where the program is.
+    /// How many steps to run, about, before looking where the program is.
     pub steps: u32,
     /// How many steps to run for each one there is to work out. It takes about
     /// as long to work a step out as to run it this many times.
@@ -239,7 +242,7 @@ impl Default for Patience {
         Self {
             steps: 1024,
             times: 32,
-            extra: 512,
+            extra: 256,
         }
     }
 }
@@ -269,9 +272,11 @@ pub struct Program<'a> {
     pub(crate) blocks: Vec<Block>,
     pub patience: Patience,
     regions: Vec<Region>,
+    /// How many regions aren't worked out yet, and whether the rest is.
+    waiting: usize,
+    rest_worked_out: bool,
     /// How many steps ran.
     ran: u64,
-    worked_out: bool,
 }
 
 /// Where each step starts in the source, if somebody wants to know.
@@ -347,6 +352,7 @@ impl<'a> Program<'a> {
             bracket: '[',
             offset,
         }));
+        program.waiting = program.regions.len();
         if unmatched.is_empty() {
             Ok(program)
         } else {
@@ -449,7 +455,22 @@ impl<'a> Program<'a> {
             });
             return;
         }
-        self.steps[start].action = Action::Open(index(end));
+        self.steps[start].action = match self.steps[start + 1..end] {
+            [
+                Step {
+                    by: 0,
+                    action: Action::Add(plus),
+                },
+                Step {
+                    action: Action::Add(minus),
+                    ..
+                },
+            ] if stride == 0 && plus.wrapping_add(minus) == 0 => Action::Hunt {
+                end: index(end),
+                plus,
+            },
+            _ => Action::Open(index(end)),
+        };
         if let Action::Add(amount) = self.steps[end - 1].action
             && let Ok(shift) = i16::try_from(stride)
         {
@@ -525,7 +546,7 @@ impl<'a> Program<'a> {
 
     /// Notes that the program ran as many steps as [`Patience`] says and is at
     /// this one now. Then it may be worth it to work out the loops around it,
-    /// or even everything. Returns whether nothing is left to work out.
+    /// or everything it has used. Returns whether nothing is left to work out.
     pub(crate) fn has_run(&mut self, step: usize) -> bool {
         let Patience {
             steps,
@@ -535,38 +556,50 @@ impl<'a> Program<'a> {
         let worth =
             |ran: u64, length: usize| ran >= (length as u64 + u64::from(extra)) * u64::from(times);
         self.ran += u64::from(steps);
-        // Much of a program may never run, so all of it has to wait twice as long.
-        if worth(self.ran / 2, self.steps.len()) {
-            self.work_out();
-        } else if let Some(last) = self
+        if let Some(last) = self
             .regions
             .partition_point(|region| region.start <= step)
             .checked_sub(1)
+            && let region = &mut self.regions[last]
+            && step <= region.end
         {
-            let region = &mut self.regions[last];
             region.ran += u64::from(steps);
-            let length = region.end - region.start;
-            if step <= region.end && !region.worked_out && worth(region.ran, length) {
+            if !region.worked_out && worth(region.ran, region.end - region.start) {
                 self.work_out_region(last);
             }
         }
-        self.worked_out
+        // The rest is worked out together, so it has to wait twice as long. Much
+        // of a program may never run, and that part goes on waiting.
+        if !self.rest_worked_out && worth(self.ran / 2, self.steps.len()) {
+            self.work_out_regions(|region| region.ran > 0);
+            self.work_out_rest();
+        }
+        self.rest_worked_out && self.waiting == 0
     }
 
     /// Works out all loops. The original steps stay in place, so an optimized
     /// loop can fall through to its body if its assumptions fail, and a program
     /// that's already running can go on from any step.
     pub fn work_out(&mut self) {
-        if self.worked_out {
-            return;
-        }
-        self.worked_out = true;
+        self.work_out_regions(|_| true);
+        self.work_out_rest();
+    }
+
+    fn work_out_regions(&mut self, wanted: impl Fn(&Region) -> bool) {
         for index in 0..self.regions.len() {
-            if !self.regions[index].worked_out {
+            let region = &self.regions[index];
+            if !region.worked_out && wanted(region) {
                 self.work_out_region(index);
             }
         }
-        // What's left are loops with I/O and the steps outside of loops.
+    }
+
+    /// Works out what no region covers: loops with I/O and the steps outside of
+    /// loops.
+    fn work_out_rest(&mut self) {
+        if std::mem::replace(&mut self.rest_worked_out, true) {
+            return;
+        }
         let known = self.nests.len();
         let regions = std::mem::take(&mut self.regions);
         let mut starts = Starts::new(0..self.steps.len());
@@ -596,6 +629,7 @@ impl<'a> Program<'a> {
 
     /// Works out a loop without I/O and all loops in it.
     fn work_out_region(&mut self, region: usize) {
+        self.waiting -= 1;
         let region = &mut self.regions[region];
         region.worked_out = true;
         let Region {
@@ -668,7 +702,7 @@ impl<'a> Program<'a> {
                     | Action::Split { end, .. }
                     | Action::Scan { end, .. }
                     | Action::ReturnScan { turn: end, .. } => end as usize,
-                    Action::Open(_) => {
+                    Action::Open(_) | Action::Hunt { .. } => {
                         let Some(index) = starts.get(end) else { break };
                         if nests[index].leaves {
                             inside.push(end + 1..nests[index].end);
@@ -803,6 +837,10 @@ mod tests {
         assert!(matches!(step("[->+<]", 0), Move { .. }));
         assert!(matches!(step("[->+>+<<]", 0), Split { .. }));
         assert!(matches!(step("[->++<]", 0), Transfer(_)));
+        let parsed = |source: &str| Program::parse(source.as_bytes()).unwrap().steps[0].action;
+        assert!(matches!(parsed("[--<<++]"), Hunt { end: 3, .. }));
+        assert!(matches!(parsed("[--<<+]"), Open(3)));
+        assert!(matches!(parsed("[--<<++>]"), Open(3)));
         // Four steps make a block, unless something has to happen in between.
         assert!(matches!(step(">+>-[-]>[->+<]", 0), Block(0)));
         assert!(matches!(step(">+>-.>[->+<]", 0), Add(1)));

@@ -501,11 +501,11 @@ impl Builder {
                     at = 0;
                     i = close;
                 }
-                Action::Open(_) | Action::Nest(_) => {
+                Action::Open(_) | Action::Hunt { .. } | Action::Nest(_) => {
                     let inner = by_start.get(i).map(|index| (index, &nests[index]));
                     let close = match program.steps[i].action {
                         Action::Nest(index) => nests[index as usize].end,
-                        Action::Open(end) => end as usize,
+                        Action::Open(end) | Action::Hunt { end, .. } => end as usize,
                         _ => return None,
                     };
                     match inner {
@@ -900,7 +900,7 @@ pub(super) fn find(
 ) {
     let mut b = Builder::default();
     for start in steps.rev() {
-        if let Action::Open(end) = program.steps[start].action
+        if let Action::Open(end) | Action::Hunt { end, .. } = program.steps[start].action
             && let Some(mut nest) = Nest::of(&mut b, program, start, end as usize, nests, by_start)
         {
             nest.id = nests.len();

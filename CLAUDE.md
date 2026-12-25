@@ -20,16 +20,20 @@ cargo fmt --all --check && cargo clippy --all-targets --all-features --locked --
   touched. The original steps stay in place for whatever a routine can't do, and
   near the ends of the tape.
 - A program starts with its plain steps. Its loops are only worked out once it has
-  spent some time in them, because that takes longer than many programs run.
-  `Patience` in `src/program.rs` says when, and the random programs try it at any
-  step.
+  spent some time in them, because that takes longer than many programs run. Those
+  it was never seen in go on waiting. `Patience` in `src/program.rs` says when, and
+  the random programs also try it at every jump.
 - `src/cli.rs` reads the options and draws the help, `src/console.rs` is the
   program's input and output, and `src/update.rs` is `turbofuck update`.
+- What a program prints goes out in blocks, and `src/console/` sees to blocks that
+  don't fill up: with a timer on Linux and macOS, because starting a thread takes
+  longer than many programs run, and with a thread elsewhere.
 - A file name on its own skips clap, to start faster. That's a single exception:
   don't extend it, and don't take it as a precedent. clap parses everything else.
 - `src/start.rs` replaces Rust's own start-up on Macs with Apple silicon, where
   each system function a program links to makes it start later. It looks the
-  functions up when they're first called.
+  functions up when they're first called, and has the memory most programs need.
+  A table of addresses makes turbofuck start later too.
 - `tests/random_programs.rs` compares the engine with an interpreter that takes
   no shortcuts. A new shortcut in the engine needs random programs that use it.
 - `tests/programs/` holds other people's programs under their own licenses. Keep

@@ -1069,14 +1069,12 @@ macro_rules! goes_on {
 
 macro_rules! routines {
     ($([$($item:tt)*])*) => {
-        const COUNT: usize = [$(name!($($item)*)),*].len();
-        const ORDER: [usize; COUNT] = order(&[$(shape(name!($($item)*))),*]);
-        /// The shapes with a routine of their own, from the lowest number on.
-        static SHAPES: [u128; COUNT] = sort([$(shape(name!($($item)*))),*]);
-
-        impl<C: Cell> Routines<C> {
-            /// The routines for `SHAPES`.
-            const ALL: &[Routine<C>; COUNT] = &sort([$({
+        /// The routine for a shape, if it has one of its own.
+        ///
+        /// The compiler turns this into a binary search. A table would do as well,
+        /// but on some systems every address in it makes turbofuck start later.
+        fn routine<C: Cell>(wanted: u128) -> Option<Routine<C>> {
+            $(if wanted == const { shape(name!($($item)*)) } {
                 #[allow(unused_assignments, unused_mut, unused_variables)]
                 unsafe fn run<C: Cell>(
                     nest: &Nest,
@@ -1107,45 +1105,14 @@ macro_rules! routines {
                         }
                     }
                 }
-                run::<C> as Routine<C>
-            }),*]);
+                return Some(run::<C>);
+            })*
+            None
         }
+
+        #[cfg(test)]
+        const SHAPES: &[&str] = &[$(name!($($item)*)),*];
     };
-}
-
-/// Where each shape is in the list below, from the lowest number on.
-const fn order(shapes: &[u128; COUNT]) -> [usize; COUNT] {
-    let mut order = [0; COUNT];
-    let mut count = 0;
-    while count < COUNT {
-        let mut at = count;
-        while at > 0 && shapes[order[at - 1]] > shapes[count] {
-            order[at] = order[at - 1];
-            at -= 1;
-        }
-        assert!(
-            at == 0 || shapes[order[at - 1]] < shapes[count],
-            "a shape is there twice"
-        );
-        order[at] = count;
-        count += 1;
-    }
-    order
-}
-
-const fn sort<T: Copy>(unsorted: [T; COUNT]) -> [T; COUNT] {
-    let mut sorted = unsorted;
-    let mut i = 0;
-    while i < COUNT {
-        sorted[i] = unsorted[ORDER[i]];
-        i += 1;
-    }
-    sorted
-}
-
-fn routine<C: Cell>(shape: u128) -> Option<Routine<C>> {
-    let at = SHAPES.binary_search(&shape).ok()?;
-    Some(Routines::ALL[at])
 }
 
 routines! {
@@ -1737,4 +1704,17 @@ routines! {
     [M Z L A A A L S A L L Z L L]
     [S L S Z T L L L T X L X L T]
     [Z Z ( Z C Z ) C Z ( A Z ) A]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHAPES;
+
+    #[test]
+    fn every_shape_is_listed_once() {
+        let mut shapes = SHAPES.to_vec();
+        shapes.sort_unstable();
+        shapes.dedup();
+        assert_eq!(shapes.len(), SHAPES.len());
+    }
 }
