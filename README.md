@@ -70,6 +70,11 @@ The exit status is 0 when the program reaches its end, 1 when it can't be read o
 
 `bfi` gets through all the common Brainfuck benchmarks, like Mandelbrot, Collatz, Counter, Factor and Sudoku, in **3.4 seconds** total. The next fastest interpreter takes 6.1 seconds, and a naive one written in C takes 64.5.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dsretenovic/brainfuck/main/tests/benchmarks/chart-dark.svg">
+  <img alt="Bar chart of the time per benchmark for bfi, bropt, brust and bfrs. bfi has the shortest bar on all 12 programs." src="https://raw.githubusercontent.com/dsretenovic/brainfuck/main/tests/benchmarks/chart-light.svg">
+</picture>
+
 These times are from an Apple M5 Pro. The [full benchmarks](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks) have every program, every interpreter and the steps to run them yourself.
 
 ## Development

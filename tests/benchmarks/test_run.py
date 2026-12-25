@@ -10,6 +10,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
+import chart
 import run
 
 
@@ -127,6 +128,12 @@ class OutputTests(unittest.TestCase):
         self.assertIn("bfi  2.0000s  1/1 fastest", output.getvalue())
         self.assertIn("bropt  3.0000s  0/1 fastest  bfi wins 1/1", output.getvalue())
         self.assertIn("naive-c  1.0000s  bfi wins 0/1", output.getvalue())
+
+
+class ChartTests(unittest.TestCase):
+    def test_the_charts_match_the_results(self):
+        for path, drawing in chart.charts().items():
+            self.assertEqual(path.read_text(encoding="utf-8"), drawing, f"run chart.py to redraw {path.name}")
 
 
 if __name__ == "__main__":
