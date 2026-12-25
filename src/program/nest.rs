@@ -140,8 +140,6 @@ pub(crate) struct Window {
 pub(crate) struct Nest {
     pub start: usize,
     pub end: usize,
-    /// The step to go on with after the loop.
-    pub next: usize,
     pub items: [Item; ITEMS],
     /// The kinds of its items, and at least one `None` after them.
     pub kinds: [Kind; ITEMS + 1],
@@ -162,6 +160,9 @@ pub(crate) struct Nest {
     /// Whether a later round could begin with the same cells as an earlier one,
     /// often enough to look out for it.
     pub repeats: bool,
+    /// Whether it has a loop somewhere that only the steps can run. They're
+    /// likely to run what's around that loop too.
+    pub leaves: bool,
 }
 
 /// A few values by cell, in order.
@@ -197,19 +198,33 @@ impl<V> Cells<V> {
     }
 }
 
-/// Where the nest that starts at a step is among the nests.
-#[derive(Default)]
-pub(crate) struct Starts(Vec<Option<u32>>);
+/// Where the nest that starts at a step is among the nests, for some of the
+/// steps.
+pub(crate) struct Starts {
+    first: usize,
+    nests: Vec<Option<u32>>,
+}
 
 impl Starts {
+    pub fn new(steps: Range<usize>) -> Self {
+        Self {
+            first: steps.start,
+            nests: vec![None; steps.len()],
+        }
+    }
+
     pub fn get(&self, step: usize) -> Option<usize> {
-        self.0[step].map(|index| index as usize)
+        self.nests[step - self.first].map(|index| index as usize)
+    }
+
+    pub fn set(&mut self, step: usize, index: usize) {
+        self.nests[step - self.first] = Some(index as u32);
     }
 
     /// Forgets the nests that aren't as wanted.
     pub fn retain(&mut self, wanted: impl Fn(usize) -> bool) {
-        for start in &mut self.0 {
-            *start = start.filter(|&index| wanted(index as usize));
+        for nest in &mut self.nests {
+            *nest = nest.filter(|&index| wanted(index as usize));
         }
     }
 }
@@ -421,7 +436,7 @@ impl Builder {
                     self.known.0.clear();
                 }
             }
-            let by = i32::try_from(program.steps[i].by).ok()?;
+            let by = program.steps[i].by;
             at = at
                 .checked_add(by)
                 .filter(|at| at.unsigned_abs() < 1 << 28)?;
@@ -434,11 +449,11 @@ impl Builder {
             };
             match program.steps[i].action {
                 Action::Stay => {}
-                Action::Add(plus) => self.add(at, plus),
+                Action::Add(plus) | Action::AddClose { amount: plus, .. } => self.add(at, plus),
                 Action::Set(plus) => self.set(at, plus),
-                Action::Transfer(index) => {
-                    let t = &program.transfers[index];
-                    let cell = |distance: isize| Some(at + i32::try_from(distance).ok()?);
+                Action::Transfer(_) | Action::Move { .. } | Action::Split { .. } => {
+                    let t = program.transfer(i)?;
+                    let cell = |distance: i32| at.checked_add(distance);
                     self.reach(cell(t.left)?);
                     self.reach(cell(t.right)?);
                     let adds = t
@@ -465,9 +480,14 @@ impl Builder {
                     }
                     i = t.end;
                 }
-                Action::Scan { end: close, change } => {
+                Action::Scan { .. } | Action::ReturnScan { .. } => {
+                    let (close, change) = match program.steps[i].action {
+                        Action::Scan { end, change } => (end as usize, change),
+                        Action::ReturnScan { turn, .. } => (turn as usize, 0),
+                        _ => return None,
+                    };
                     let item = Item {
-                        from: i32::try_from(program.steps[close].by).ok()?,
+                        from: program.steps[close].by,
                         plus: change,
                         ..moved(i)
                     };
@@ -481,8 +501,13 @@ impl Builder {
                     at = 0;
                     i = close;
                 }
-                Action::Open(close) => {
+                Action::Open(_) | Action::Nest(_) => {
                     let inner = by_start.get(i).map(|index| (index, &nests[index]));
+                    let close = match program.steps[i].action {
+                        Action::Nest(index) => nests[index as usize].end,
+                        Action::Open(end) => end as usize,
+                        _ => return None,
+                    };
                     match inner {
                         Some((_, nest)) if nest.search => {
                             let item = Item {
@@ -738,6 +763,19 @@ fn join_ladder(items: &mut Vec<(Kind, Item)>, nests: &[Nest]) {
     *items = joined;
 }
 
+/// Whether the steps would have to take over in every round before the routine
+/// has done much, as in `[[.>]<]`. The loop's own cell isn't 0 at that point.
+fn leaves_at_once(items: &[(Kind, Item)]) -> bool {
+    for &(kind, item) in items {
+        match kind {
+            Kind::Leave => return item.to == 0,
+            _ if !kind.is_straight() || item.to == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Finds searches that go back the way the pointer just came, and those right
 /// before a loop that moves values along the same way.
 fn link(items: &mut [(Kind, Item)], nests: &[Nest]) {
@@ -852,34 +890,24 @@ fn fills(changes: &[(Kind, Item)]) -> bool {
     here.next().is_some_and(filled) && here.next().is_none()
 }
 
-/// Every loop that can run as a nest, inner ones first, and where to find
-/// them by their first step.
-pub(super) fn find(program: &Program) -> (Vec<Nest>, Starts) {
-    let is_loop = |step: &&Step| matches!(step.action, Action::Open(_));
-    let mut nests = Vec::with_capacity(program.steps.iter().filter(is_loop).count());
+/// Finds the loops starting at these steps that can run as a nest, inner ones
+/// first.
+pub(super) fn find(
+    program: &Program,
+    nests: &mut Vec<Nest>,
+    by_start: &mut Starts,
+    steps: Range<usize>,
+) {
     let mut b = Builder::default();
-    let mut by_start = Starts(vec![None; program.steps.len()]);
-    for start in (0..program.steps.len()).rev() {
+    for start in steps.rev() {
         if let Action::Open(end) = program.steps[start].action
-            && let Some(mut nest) = Nest::of(&mut b, program, start, end, &nests, &by_start)
+            && let Some(mut nest) = Nest::of(&mut b, program, start, end as usize, nests, by_start)
         {
             nest.id = nests.len();
-            by_start.0[start] = Some(nests.len() as u32);
+            by_start.set(start, nests.len());
             nests.push(nest);
         }
     }
-    // A loop inside another starts often and rarely runs for long.
-    let mut covered = 0;
-    for (start, step) in program.steps.iter().enumerate() {
-        if let Action::Open(end) = step.action {
-            if start >= covered {
-                covered = end;
-            } else if let Some(index) = by_start.get(start) {
-                nests[index].repeats = false;
-            }
-        }
-    }
-    (nests, by_start)
 }
 
 impl Nest {
@@ -894,7 +922,7 @@ impl Nest {
         let steps = &program.steps;
         b.restart(start + 1, Some(0), 2 * ITEMS);
         let at = b.steps(program, start + 1..end, nests, by_start)?;
-        let shift = at.checked_add(i32::try_from(steps[end].by).ok()?)?;
+        let shift = at.checked_add(steps[end].by)?;
         b.reach(shift);
         b.flush();
         b.close_window();
@@ -923,7 +951,7 @@ impl Nest {
         if shift == 0 {
             join_ladder(&mut b.items, nests);
         }
-        if b.items.len() > ITEMS {
+        if b.items.len() > ITEMS || leaves_at_once(&b.items) {
             return None;
         }
         link(&mut b.items, nests);
@@ -947,7 +975,6 @@ impl Nest {
         Some(Self {
             start,
             end,
-            next: end + 1,
             items,
             kinds,
             shape,
@@ -962,6 +989,11 @@ impl Nest {
                 None => true,
                 Some(base) => base + shift == 0 && !b.counts_down(nests),
             },
+            leaves: b.items.iter().any(|&(kind, item)| match kind {
+                Kind::Leave => true,
+                Kind::Loop => nests[item.index as usize].leaves,
+                _ => false,
+            }),
         })
     }
 
@@ -1130,9 +1162,15 @@ pub(crate) const fn shape(letters: &str) -> u128 {
 mod tests {
     use super::*;
 
+    fn nests(source: &str) -> Vec<Nest> {
+        let mut program = Program::parse(source.as_bytes()).unwrap();
+        program.work_out();
+        program.nests
+    }
+
     /// The nest of the program's last loop to end.
     fn nest(source: &str) -> Nest {
-        let nests = Program::parse(source.as_bytes()).unwrap().nests;
+        let nests = nests(source);
         nests.into_iter().max_by_key(|nest| nest.end).unwrap()
     }
 
@@ -1157,7 +1195,7 @@ mod tests {
             ("[-[->[>]<]>]", "AL"),
             ("[-[.]]", "AX"),
         ] {
-            let nest = Program::parse(source.as_bytes()).unwrap().nests.pop();
+            let nest = nests(source).pop();
             let found: Vec<_> = nest.unwrap().items().map(|(kind, _)| kind).collect();
             let expected: Vec<_> = letters.bytes().map(Kind::of).collect();
             assert_eq!(found, expected, "{source}");

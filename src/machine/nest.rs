@@ -24,21 +24,23 @@ const MEMORY_BITS: u32 = 12;
 
 /// What all routines of a program share.
 pub(super) struct Shared<'a, C> {
-    program: &'a Program,
+    program: &'a Program<'a>,
     /// Where the steps take over.
     pub pointer: usize,
     pub step: usize,
     /// What loops have done before: which loop, and its cells before and after.
-    memory: Vec<(usize, Cells<C>, Cells<C>)>,
+    pub memory: Memory<C>,
 }
 
+type Memory<C> = Vec<(usize, Cells<C>, Cells<C>)>;
+
 impl<'a, C: Cell> Shared<'a, C> {
-    pub fn new(program: &'a Program) -> Self {
+    pub fn new(program: &'a Program, memory: Memory<C>) -> Self {
         Self {
             program,
             pointer: 0,
             step: 0,
-            memory: Vec::new(),
+            memory,
         }
     }
 }
@@ -46,7 +48,7 @@ impl<'a, C: Cell> Shared<'a, C> {
 type Routine<C> = unsafe fn(&Nest, &[Routines<C>], *mut C, usize, usize, &mut Shared<C>) -> usize;
 
 /// A nest with the routine for its shape.
-pub(super) struct Routines<'a, C> {
+pub(super) struct Routines<C> {
     routine: Changing<Routine<C>>,
     /// The routine that does the work, if `routine` tries to avoid it.
     plain: Changing<Routine<C>>,
@@ -61,7 +63,7 @@ pub(super) struct Routines<'a, C> {
     table: OnceCell<Box<Table>>,
     /// How many rounds the steps still have to watch it, if it may repeat itself.
     pub trials: Changing<u32>,
-    pub nest: &'a Nest,
+    nest: Nest,
 }
 
 /// The effect of some rounds of a counted loop on each of its cells: how many
@@ -121,8 +123,8 @@ unsafe fn choose<C: Cell>(
     }
 }
 
-impl<'a, C: Cell> Routines<'a, C> {
-    pub fn new(nest: &'a Nest) -> Self {
+impl<C: Cell> Routines<C> {
+    pub fn new(nest: &Nest) -> Self {
         Self {
             routine: Changing::new(choose),
             plain: Changing::new(choose),
@@ -132,12 +134,12 @@ impl<'a, C: Cell> Routines<'a, C> {
             hits: Changing::new(0),
             table: OnceCell::new(),
             trials: Changing::new(if nest.repeats { super::TRIAL } else { 0 }),
-            nest,
+            nest: nest.clone(),
         }
     }
 
     fn choose(&self, cells: usize) {
-        let nest = self.nest;
+        let nest = &self.nest;
         let fits = nest.reach() < cells;
         let plain = if !fits {
             stand_aside
@@ -176,7 +178,7 @@ impl<'a, C: Cell> Routines<'a, C> {
         // and `new` made sure that a window is never longer than the tape.
         unsafe {
             (self.routine.get())(
-                self.nest,
+                &self.nest,
                 all,
                 cells.as_mut_ptr(),
                 cells.len(),
@@ -497,7 +499,7 @@ const UNWIND: u8 = 5;
 
 struct Runner<'a, 'b, C> {
     items: &'a [Item],
-    all: &'a [Routines<'a, C>],
+    all: &'a [Routines<C>],
     cells: *mut C,
     len: usize,
     pointer: usize,
@@ -718,7 +720,7 @@ impl<C: Cell> Runner<'_, '_, C> {
     unsafe fn slide(&mut self, i: usize, start: usize) -> bool {
         unsafe {
             let by = self.item(i).from as isize;
-            let nest = self.all.get_unchecked(self.item(i + 1).index as usize).nest;
+            let nest = &self.all.get_unchecked(self.item(i + 1).index as usize).nest;
             let from = nest.items[0].from as isize;
             let window = nest.window;
             // The other loop may be too long for the tape at all.
@@ -783,7 +785,7 @@ impl<C: Cell> Runner<'_, '_, C> {
             if *self.cell(0) != C::default() {
                 let inner = self.all.get_unchecked(index as usize);
                 self.pointer = (inner.routine.get())(
-                    inner.nest,
+                    &inner.nest,
                     self.all,
                     self.cells,
                     self.len,
@@ -880,7 +882,9 @@ impl<C: Cell> Runner<'_, '_, C> {
     }
 }
 
-/// Runs a block, and returns where it leaves the pointer.
+/// Runs a block, and returns where it leaves the pointer. Being part of the main
+/// loop makes programs that need the steps a lot up to a fifth faster.
+#[inline(always)]
 pub(super) fn block<C: Cell>(
     block: &Block,
     all: &[Routines<C>],

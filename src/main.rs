@@ -97,9 +97,9 @@ fn run_file(file: &Path, settings: &Settings) -> Result<(), String> {
     let program = Program::parse(&source).map_err(|brackets| unmatched(&brackets, at))?;
     // The process is about to end, which frees a large program much faster than
     // going through all its parts.
-    let program = ManuallyDrop::new(program);
+    let mut program = ManuallyDrop::new(program);
     let stopped = machine::run(
-        &program,
+        &mut program,
         settings,
         &mut console::input(),
         &mut console::output(),

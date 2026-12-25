@@ -65,7 +65,7 @@ pub enum Stop {
 
 /// Runs a program from start to end.
 pub fn run(
-    program: &Program,
+    program: &mut Program,
     settings: &Settings,
     input: &mut dyn Read,
     output: &mut dyn Write,
@@ -80,261 +80,390 @@ pub fn run(
     result.and(flushed)
 }
 
+/// Runs a program a few steps at a time, until its loops are worked out as far
+/// as that's worth it, and then the rest in one go.
 fn execute<C: Cell>(
-    program: &Program,
+    program: &mut Program,
     settings: &Settings,
     input: &mut dyn Read,
     output: &mut dyn Write,
 ) -> Result<(), Stop> {
-    interpret::<C, false>(
-        program,
-        settings.eof,
-        &mut Input::new(input),
-        output,
-        Tape::<C>::new(settings),
-        (0, 0),
-        &mut LoopCache::default(),
-    )
-    .map(|_| ())
+    let mut input = Input::new(input);
+    let mut tape = Tape::<C>::new(settings);
+    let mut cache = LoopCache::default();
+    let mut nests = Vec::new();
+    let mut memory = Vec::new();
+    let mut place = Place::default();
+    let mut limit = program.patience.steps;
+    if limit == 0 {
+        program.work_out();
+    }
+    loop {
+        let new = program.nests[nests.len()..].iter();
+        nests.extend(new.map(nest::Routines::new));
+        let mut shared = nest::Shared::new(program, memory);
+        let mut run = Run {
+            program,
+            eof: settings.eof,
+            input: &mut input,
+            output,
+            tape: &mut tape,
+            nests: &nests,
+            shared: &mut shared,
+            cache: &mut cache,
+        };
+        if limit == 0 {
+            return run.steps::<TO_THE_END>(place).map(|_| ());
+        }
+        place = run.steps::<SOME>(Place {
+            left: limit,
+            ..place
+        })?;
+        if place.left > 0 {
+            return Ok(());
+        }
+        memory = shared.memory;
+        if program.has_run(place.step) {
+            limit = 0;
+        }
+    }
 }
 
 /// How many steps a loop takes with these cells, up to a limit.
 #[cold]
 fn steps_taken<C: Cell>(program: &Program, nest: &Nest, cells: &[C], pointer: usize) -> u32 {
     const LIMIT: u32 = 256;
-    let tape = Tape {
-        cells: cells.to_vec(),
-        wrap: false,
+    let place = Place {
+        pointer,
+        step: nest.start + 1,
+        left: LIMIT,
+        until: nest.end + 1,
     };
-    let left = interpret::<C, true>(
-        program,
-        Eof::Zero,
-        &mut Input::new(&mut io::empty()),
-        &mut io::sink(),
-        tape,
-        (pointer, nest.start + 1),
-        &mut LoopCache {
-            limit: LIMIT,
-            until: nest.end + 1,
-            ..LoopCache::default()
-        },
-    );
-    left.map_or(LIMIT, |left| LIMIT - left)
+    let taken = experiment(program, cells, place, &mut LoopCache::default());
+    taken.map_or(LIMIT, |place| LIMIT - place.left)
 }
 
-/// Runs a program from this cell and step on.
-fn interpret<C: Cell, const RECORD: bool>(
+/// Runs steps without I/O on a private tape that ends after these cells.
+fn experiment<C: Cell>(
     program: &Program,
-    eof: Eof,
-    input: &mut Input,
-    output: &mut dyn Write,
-    mut tape: Tape<C>,
-    (mut pointer, mut next): (usize, usize),
+    cells: &[C],
+    place: Place,
     cache: &mut LoopCache<C>,
-) -> Result<u32, Stop> {
-    let zero = C::default();
-    let mut step = program.steps.get(next);
-    let nests: Vec<_> = if RECORD {
-        Vec::new()
-    } else {
-        let nests = program.nests.iter();
-        nests.map(nest::Routines::<C>::new).collect()
+) -> Result<Place, Stop> {
+    let mut nothing = io::empty();
+    let mut run = Run {
+        program,
+        eof: Eof::Zero,
+        input: &mut Input::new(&mut nothing),
+        output: &mut io::sink(),
+        tape: &mut Tape {
+            cells: cells.to_vec(),
+            wrap: false,
+        },
+        nests: &[],
+        shared: &mut nest::Shared::new(program, Vec::new()),
+        cache,
     };
-    let mut shared = nest::Shared::new(program);
-    // Bound speculative work even when a nested loop runs for a long time.
-    let mut budget = cache.limit;
-    // A jump fetches its own next step instead of sharing the fetch at the end
-    // of the loop. That makes it a branch the processor can predict, where one
-    // shared fetch would wait for the cell every time.
-    while let Some(&Step { by, action }) = step {
-        if RECORD {
-            if budget == 0 || next == cache.until {
-                break;
-            }
-            budget -= 1;
+    run.steps::<RECORD>(place)
+}
+
+/// Where a program is.
+#[derive(Clone, Copy)]
+struct Place {
+    pointer: usize,
+    step: usize,
+    /// How many steps it can take.
+    left: u32,
+    /// The step to stop at.
+    until: usize,
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Self {
+            pointer: 0,
+            step: 0,
+            left: u32::MAX,
+            until: usize::MAX,
         }
-        pointer = tape
-            .shift(pointer, by)
-            .map_err(|edge| edge.stop(program.offset(next)))?;
-        let cell = &mut tape.cells[pointer];
-        match action {
-            Action::Stay => {}
-            Action::Add(amount) => *cell = cell.plus(amount),
-            Action::Output => output.write_all(&[cell.low_byte()]).map_err(Stop::Output)?,
-            Action::Input => match (input.next(output)?, eof) {
-                (Some(byte), _) => *cell = C::from(byte),
-                (None, Eof::Zero) => *cell = zero,
-                (None, Eof::MinusOne) => *cell = zero.plus(u32::MAX),
-                (None, Eof::Unchanged) => {}
-            },
-            Action::Open(end) => {
-                if *cell == zero {
-                    next = end + 1;
-                    step = program.steps.get(next);
-                    continue;
-                }
+    }
+}
+
+/// How to run: without a limit, for some steps, or for some steps as an
+/// experiment, which takes no shortcuts through whole loops.
+const TO_THE_END: u8 = 0;
+const SOME: u8 = 1;
+const RECORD: u8 = 2;
+
+/// A program that's running, and everything it works with.
+struct Run<'a, 'i, 's, C> {
+    program: &'a Program<'a>,
+    eof: Eof,
+    input: &'a mut Input<'i>,
+    output: &'a mut dyn Write,
+    tape: &'a mut Tape<C>,
+    nests: &'a [nest::Routines<C>],
+    shared: &'a mut nest::Shared<'s, C>,
+    cache: &'a mut LoopCache<C>,
+}
+
+impl<C: Cell> Run<'_, '_, '_, C> {
+    /// Runs the program from this place on and returns where it stopped.
+    fn steps<const MODE: u8>(&mut self, mut place: Place) -> Result<Place, Stop> {
+        let Self {
+            program,
+            eof,
+            input,
+            output,
+            tape,
+            nests,
+            shared,
+            cache,
+        } = self;
+        let (program, eof) = (*program, *eof);
+        let Place {
+            mut pointer,
+            step: mut next,
+            ..
+        } = place;
+        let zero = C::default();
+        // Finding it takes a while, and nobody asks where an experiment ended.
+        let offset = |step| {
+            if MODE == RECORD {
+                0
+            } else {
+                program.offset(step)
             }
-            Action::AddClose {
-                start,
-                amount,
-                shift,
-            } => {
-                *cell = cell.plus(amount);
-                pointer = tape
-                    .shift(pointer, shift as isize)
-                    .map_err(|e| e.stop(program.offset(next + 1)))?;
-                if tape.cells[pointer] != zero {
-                    next = start + 1;
-                    step = program.steps.get(next);
-                    continue;
+        };
+        let mut step = program.steps.get(next);
+        // Goes on after a routine that couldn't do all of its work. The next
+        // step has to come before a pause, because it can be one that starts
+        // outside of the tape and only ends on it.
+        macro_rules! take_over {
+            () => {{
+                (pointer, next) = (shared.pointer, shared.step);
+                step = program.original(next);
+                if MODE == SOME {
+                    place.left = place.left.max(1);
                 }
-                next += 1;
-            }
-            Action::Set(value) => *cell = zero.plus(value),
-            Action::ReturnScan { turn, change } => {
-                let stride = program.steps[turn].by;
-                let at = tape
-                    .scan(pointer, stride, 0)
-                    .map_err(|e| e.stop(program.offset(turn)))?;
-                tape.cells[at] = zero.plus(change);
-                // The outward scan proved every preceding cell on this
-                // stride nonzero. The return scan may start where we did.
-                // If the addition wraps to zero it must stop at the turn.
-                if tape.cells[at] == zero {
-                    pointer = at;
+                continue;
+            }};
+        }
+        // Lets a loop's routine run it to its end.
+        macro_rules! run_nest {
+            ($index:expr) => {{
+                let index: usize = $index;
+                let at = nests[index].run(nests, &mut tape.cells, pointer, shared);
+                if at == nest::LEFT {
+                    take_over!();
                 }
-                next = turn + 2;
+                pointer = at;
+                next = program.after[index];
+            }};
+        }
+        macro_rules! another_round {
+            ($index:expr) => {{
+                let index: usize = $index;
+                if MODE == RECORD {
+                    next = program.nests[index].start + 1;
+                } else {
+                    run_nest!(index);
+                }
                 step = program.steps.get(next);
                 continue;
-            }
-            Action::Scan { end, change } => {
-                let stride = program.steps[end].by;
-                pointer = tape
-                    .scan(pointer, stride, change)
-                    .map_err(|edge| edge.stop(program.offset(end)))?;
-                next = end + 1;
-                step = program.steps.get(next);
-                continue;
-            }
-            Action::Move { end, to } => {
-                if tape.distribute(pointer, [to as isize]) {
-                    next = end + 1;
-                    step = program.steps.get(next);
-                    continue;
+            }};
+        }
+        // A jump fetches its own next step instead of sharing the fetch at the end
+        // of the loop. That makes it a branch the processor can predict, where one
+        // shared fetch would wait for the cell every time.
+        while let Some(&Step { by, action }) = step {
+            if MODE != TO_THE_END {
+                if place.left == 0 || next == place.until {
+                    break;
                 }
+                place.left -= 1;
             }
-            Action::Split { end, first, second } => {
-                if tape.distribute(pointer, [first as isize, second as isize]) {
-                    next = end + 1;
-                    step = program.steps.get(next);
-                    continue;
-                }
-            }
-            Action::Repeat { start, nest } => {
-                if RECORD {
-                    if Some(start) == cache.start {
-                        if pointer != 0 || *cell == zero {
-                            return Ok(0);
-                        }
-                        cache.after.copy_from_slice(&tape.cells);
-                        cache.rounds += 1;
-                    }
-                } else if *cell != zero {
-                    // A loop that never repeats itself runs as a nest instead.
-                    let watched = nests.get(nest);
-                    if let Some(nest) = watched
-                        && nest.trials.get() == 0
-                    {
-                        let at = nest.run(&nests, &mut tape.cells, pointer, &mut shared);
-                        next = if at == nest::LEFT {
-                            pointer = shared.pointer;
-                            shared.step
-                        } else {
-                            pointer = at;
-                            next + 1
-                        };
+            pointer = tape
+                .shift(pointer, by as isize)
+                .map_err(|edge| edge.stop(offset(next)))?;
+            let cell = &mut tape.cells[pointer];
+            match action {
+                Action::Stay => {}
+                Action::Add(amount) => *cell = cell.plus(amount),
+                Action::Output => output.write_all(&[cell.low_byte()]).map_err(Stop::Output)?,
+                Action::Input => match (input.next(output)?, eof) {
+                    (Some(byte), _) => *cell = C::from(byte),
+                    (None, Eof::Zero) => *cell = zero,
+                    (None, Eof::MinusOne) => *cell = zero.plus(u32::MAX),
+                    (None, Eof::Unchanged) => {}
+                },
+                Action::Open(end) => {
+                    if *cell == zero {
+                        next = end as usize + 1;
                         step = program.steps.get(next);
                         continue;
                     }
-                    let repeated = cache.repeat(program, start, &mut tape.cells[pointer..]);
-                    if let Some(nest) = watched {
-                        nest.trials.set(if repeated {
-                            TRIAL
-                        } else {
-                            nest.trials.get() - 1
-                        });
-                    }
                 }
-                if tape.cells[pointer] != zero {
-                    next = start + 1;
+                Action::AddClose {
+                    start,
+                    amount,
+                    shift,
+                } => {
+                    *cell = cell.plus(amount);
+                    pointer = tape
+                        .shift(pointer, shift as isize)
+                        .map_err(|e| e.stop(offset(next + 1)))?;
+                    if tape.cells[pointer] != zero {
+                        next = start as usize + 1;
+                        step = program.steps.get(next);
+                        continue;
+                    }
+                    next += 1;
+                }
+                Action::Set(value) => *cell = zero.plus(value),
+                Action::ReturnScan { turn, change } => {
+                    let turn = turn as usize;
+                    let stride = program.steps[turn].by as isize;
+                    let at = tape
+                        .scan(pointer, stride, 0)
+                        .map_err(|e| e.stop(offset(turn)))?;
+                    tape.cells[at] = zero.plus(change);
+                    // The outward scan proved every preceding cell on this
+                    // stride nonzero. The return scan may start where we did.
+                    // If the addition wraps to zero it must stop at the turn.
+                    if tape.cells[at] == zero {
+                        pointer = at;
+                    }
+                    next = turn + 2;
                     step = program.steps.get(next);
                     continue;
                 }
-            }
-            Action::Nest(index) => {
-                let nest = &program.nests[index];
-                next = if *cell == zero {
-                    nest.next
-                } else if RECORD || nests[index].trials.get() > 0 {
-                    nest.start + 1
-                } else {
-                    let at = nests[index].run(&nests, &mut tape.cells, pointer, &mut shared);
-                    if at == nest::LEFT {
-                        pointer = shared.pointer;
-                        shared.step
-                    } else {
-                        pointer = at;
-                        nest.next
+                Action::Scan { end, change } => {
+                    let end = end as usize;
+                    let stride = program.steps[end].by as isize;
+                    pointer = tape
+                        .scan(pointer, stride, change)
+                        .map_err(|edge| edge.stop(offset(end)))?;
+                    next = end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+                Action::Move { end, to } => {
+                    if tape.distribute(pointer, [to as isize]) {
+                        next = end as usize + 1;
+                        step = program.steps.get(next);
+                        continue;
                     }
-                };
-                step = program.steps.get(next);
-                continue;
-            }
-            Action::Block(index) => {
-                let block = &program.blocks[index];
-                let at = if RECORD || block.reach >= tape.cells.len() {
-                    shared.pointer = pointer;
-                    shared.step = next;
-                    nest::LEFT
-                } else {
-                    nest::block(block, &nests, &mut tape.cells, pointer, &mut shared)
-                };
-                if at != nest::LEFT {
+                }
+                Action::Split { end, first, second } => {
+                    if tape.distribute(pointer, [first as isize, second as isize]) {
+                        next = end as usize + 1;
+                        step = program.steps.get(next);
+                        continue;
+                    }
+                }
+                Action::Repeat { start, nest } => {
+                    if MODE == RECORD {
+                        if Some(start as usize) == cache.start {
+                            if pointer != 0 || *cell == zero {
+                                break;
+                            }
+                            cache.after.copy_from_slice(&tape.cells);
+                            cache.rounds += 1;
+                        }
+                    } else if *cell != zero {
+                        // A loop that never repeats itself runs as a nest instead.
+                        let watched = nests.get(nest as usize);
+                        if watched.is_some_and(|nest| nest.trials.get() == 0) {
+                            another_round!(nest as usize);
+                        }
+                        let repeated =
+                            cache.repeat(program, start as usize, &mut tape.cells[pointer..]);
+                        if let Some(nest) = watched {
+                            nest.trials.set(if repeated {
+                                TRIAL
+                            } else {
+                                nest.trials.get() - 1
+                            });
+                        }
+                    }
+                    if tape.cells[pointer] != zero {
+                        next = start as usize + 1;
+                        step = program.steps.get(next);
+                        continue;
+                    }
+                }
+                Action::Nest(index) => {
+                    let index = index as usize;
+                    if *cell == zero {
+                        next = program.after[index];
+                    } else if MODE == RECORD || nests[index].trials.get() > 0 {
+                        next += 1;
+                    } else {
+                        run_nest!(index);
+                    }
+                    step = program.steps.get(next);
+                    continue;
+                }
+                Action::Round(index) => {
+                    if *cell != zero {
+                        another_round!(index as usize);
+                    }
+                }
+                Action::AddRound {
+                    nest,
+                    amount,
+                    shift,
+                } => {
+                    *cell = cell.plus(amount);
+                    pointer = tape
+                        .shift(pointer, shift as isize)
+                        .map_err(|e| e.stop(offset(next + 1)))?;
+                    if tape.cells[pointer] != zero {
+                        another_round!(nest as usize);
+                    }
+                    next += 1;
+                }
+                Action::Block(index) => {
+                    let block = &program.blocks[index as usize];
+                    let at = if MODE == RECORD || block.reach >= tape.cells.len() {
+                        shared.pointer = pointer;
+                        shared.step = next;
+                        nest::LEFT
+                    } else {
+                        nest::block(block, nests, &mut tape.cells, pointer, shared)
+                    };
+                    if at == nest::LEFT {
+                        take_over!();
+                    }
                     pointer = at;
                     next = block.end;
                     step = program.steps.get(next);
                     continue;
                 }
-                pointer = shared.pointer;
-                next = shared.step;
-                step = if next == block.start {
-                    Some(&block.first)
-                } else {
-                    program.steps.get(next)
-                };
-                continue;
-            }
-            Action::Close(start) => {
-                if *cell != zero {
-                    next = start + 1;
-                    step = program.steps.get(next);
-                    continue;
+                Action::Close(start) => {
+                    if *cell != zero {
+                        next = start as usize + 1;
+                        step = program.steps.get(next);
+                        continue;
+                    }
+                }
+                Action::Transfer(index) => {
+                    let transfer = &program.transfers[index as usize];
+                    // Without the shortcut, the loop's own steps come next.
+                    if *cell == zero || tape.transfer(pointer, transfer) {
+                        next = transfer.end + 1;
+                        step = program.steps.get(next);
+                        continue;
+                    }
                 }
             }
-            Action::Transfer(index) => {
-                let transfer = &program.transfers[index];
-                // Without the shortcut, the loop's own steps come next.
-                if *cell == zero || tape.transfer(pointer, transfer) {
-                    next = transfer.end + 1;
-                    step = program.steps.get(next);
-                    continue;
-                }
-            }
+            next += 1;
+            step = program.steps.get(next);
         }
-        next += 1;
-        step = program.steps.get(next);
+        (place.pointer, place.step) = (pointer, next);
+        Ok(place)
     }
-    Ok(budget)
 }
 
 // A loop can revisit the same handful of cells many times before it
@@ -346,27 +475,28 @@ const WARMUP: usize = 8192;
 /// After how many rounds without a repetition a loop stops being watched.
 const TRIAL: u32 = WARMUP as u32 + 1024;
 
+/// How many steps an experiment with such a loop can take.
+const EXPERIMENT: u32 = 65_536;
+
 struct LoopCache<C> {
-    /// How many steps an experiment can take, and the step that ends it.
-    limit: u32,
-    until: usize,
     start: Option<usize>,
     visits: usize,
     before: [C; WINDOW],
     after: [C; WINDOW],
     rounds: usize,
+    /// Whether to learn again: not yet, in this round, or never.
+    again: Option<bool>,
 }
 
 impl<C: Cell> Default for LoopCache<C> {
     fn default() -> Self {
         Self {
-            limit: 65_536,
-            until: usize::MAX,
             start: None,
             visits: 0,
             before: [C::default(); WINDOW],
             after: [C::default(); WINDOW],
             rounds: 0,
+            again: Some(false),
         }
     }
 }
@@ -378,6 +508,7 @@ impl<C: Cell> LoopCache<C> {
             self.start = Some(start);
             self.visits = 0;
             self.rounds = 0;
+            self.again = Some(false);
         }
         self.visits = self.visits.saturating_add(1);
         if self.visits < WARMUP {
@@ -392,6 +523,17 @@ impl<C: Cell> LoopCache<C> {
         let repeats = self.rounds > 1 && *window == self.before;
         if repeats {
             *window = self.after;
+            self.again = self.again.map(|_| true);
+        } else if self.again == Some(true) {
+            // A counter that just began anew goes through more rounds from
+            // here than from where it was the first time.
+            self.again = None;
+            let (before, after, rounds) = (self.before, self.after, self.rounds);
+            self.rounds = 0;
+            self.learn(program, start, window);
+            if self.rounds <= rounds {
+                (self.before, self.after, self.rounds) = (before, after, rounds);
+            }
         }
         repeats
     }
@@ -403,19 +545,13 @@ impl<C: Cell> LoopCache<C> {
     #[cold]
     fn learn(&mut self, program: &Program, start: usize, window: &[C; WINDOW]) {
         self.before = *window;
-        let tape = Tape {
-            cells: window.to_vec(),
-            wrap: false,
+        let place = Place {
+            step: start + 1,
+            left: EXPERIMENT,
+            ..Place::default()
         };
-        let _ = interpret::<C, true>(
-            program,
-            Eof::Zero,
-            &mut Input::new(&mut io::empty()),
-            &mut io::sink(),
-            tape,
-            (0, start + 1),
-            self,
-        );
+        // Where it ends doesn't matter, only what it saves on the way.
+        let _ = experiment(program, window, place, self);
     }
 }
 
@@ -626,7 +762,7 @@ impl<C: Cell> Tape<C> {
     /// an end of the tape.
     #[inline]
     fn transfer(&mut self, pointer: usize, transfer: &Transfer) -> bool {
-        let on_tape = |distance| pointer.wrapping_add_signed(distance) < self.cells.len();
+        let on_tape = |by: i32| pointer.wrapping_add_signed(by as isize) < self.cells.len();
         if !on_tape(transfer.left) || !on_tape(transfer.right) {
             return false;
         }
@@ -638,11 +774,11 @@ impl<C: Cell> Tape<C> {
     fn apply_transfer(&mut self, pointer: usize, transfer: &Transfer) {
         let value = std::mem::take(&mut self.cells[pointer]);
         for &(distance, factor) in &transfer.adds {
-            let cell = &mut self.cells[pointer.wrapping_add_signed(distance)];
+            let cell = &mut self.cells[pointer.wrapping_add_signed(distance as isize)];
             *cell = cell.plus(value.times(factor));
         }
         for &(distance, value) in &transfer.sets {
-            self.cells[pointer.wrapping_add_signed(distance)] = C::default().plus(value);
+            self.cells[pointer.wrapping_add_signed(distance as isize)] = C::default().plus(value);
         }
     }
 }
@@ -690,7 +826,8 @@ mod tests {
 
     #[test]
     fn replay_requires_the_same_loop_and_all_the_same_cells() {
-        let program = Program::parse(b"[-->+<]").unwrap();
+        let mut program = Program::parse(b"[-->+<]").unwrap();
+        program.work_out();
         let mut cache = LoopCache::<u8> {
             start: Some(0),
             visits: WARMUP - 1,
