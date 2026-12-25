@@ -14,6 +14,11 @@ cargo fmt --all --check && cargo clippy --all-targets --all-features --locked --
 
 - `src/program.rs` parses and `src/machine.rs` runs. Neither knows about files,
   terminals or options, so the engine is tested on its own.
+- A loop and the loops in it run in one go: `src/program/nest.rs` works out what
+  a loop does and `src/machine/nest.rs` has a routine for each common shape. Its
+  `unsafe` code relies on every stretch of cells being checked before it's
+  touched. The original steps stay in place for whatever a routine can't do, and
+  near the ends of the tape.
 - `src/cli.rs` reads the options and draws the help, `src/console.rs` is the
   program's input and output, and `src/update.rs` is `turbofuck update`.
 - `tests/random_programs.rs` compares the engine with an interpreter that takes

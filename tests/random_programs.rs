@@ -143,6 +143,173 @@ impl Random {
         source.push(b']');
     }
 
+    /// Moves by a distance and returns it.
+    fn shift(&mut self, by: isize, source: &mut Vec<u8>) -> isize {
+        let command = if by < 0 { b'<' } else { b'>' };
+        source.extend(std::iter::repeat_n(command, by.unsigned_abs()));
+        by
+    }
+
+    /// A loop out of the pieces the engine runs in one go: additions, clears,
+    /// moves, copies, conditions, searches and smaller loops of this kind.
+    fn small_loop(&mut self, depth: usize, source: &mut Vec<u8>) {
+        source.push(b'[');
+        if self.below(3) > 0 {
+            source.push(b'-');
+        }
+        let stride = self.pick(&[0, 0, 0, -9, -3, -2, -1, 1, 2, 3, 4, 9]);
+        let mut distance = 0;
+        for _ in 0..self.below(5) {
+            let by = self.pick(&[-3, -2, -1, 0, 1, 2, 3]);
+            distance += self.shift(by, source);
+            match self.below(10) {
+                0 | 1 => self.repeat(b"+-", source),
+                2 => source.extend(b"[-]"),
+                // Moves along the way of the loop, or to any cell nearby.
+                3..=5 => {
+                    let near = self.pick(&[-2, -1, 1, 2, 3]);
+                    let to = self.pick(&[stride, -stride, near]);
+                    let to = if to == 0 { near } else { to };
+                    source.extend(b"[-");
+                    self.shift(to, source);
+                    self.repeat(b"++-", source);
+                    self.shift(-to, source);
+                    source.push(b']');
+                }
+                6 => source.extend(self.pick(&[
+                    &b"[->+>+<<]>>[-<<+>>]<<"[..],
+                    b"[[-]>+<]",
+                    b"[->>[-]<<]",
+                    b"[>[-]<[-]]",
+                ])),
+                7 => {
+                    let by = self.pick(&[-9, -4, -3, -2, -1, 1, 2, 3, 4, 5, 9]);
+                    source.push(b'[');
+                    if self.below(4) == 0 {
+                        source.push(self.pick(b"+-"));
+                    }
+                    self.shift(by, source);
+                    if self.below(8) == 0 {
+                        source.push(b' ');
+                        self.shift(by.signum(), source);
+                    }
+                    source.push(b']');
+                }
+                _ if depth > 0 => self.small_loop(depth - 1, source),
+                _ => {}
+            }
+        }
+        if self.below(8) > 0 {
+            self.shift(stride - distance, source);
+        }
+        source.push(b']');
+    }
+
+    /// A loop that counts its cell down to 0 and changes the next four of a row.
+    fn counted_loop(&mut self, spread: isize, source: &mut Vec<u8>) {
+        source.extend_from_slice(b"[-");
+        for _ in 0..1 + self.below(5) {
+            let at = 1 + self.below(4) as isize;
+            self.shift(at * spread, source);
+            match self.below(6) {
+                0 => self.repeat(b"+-", source),
+                1 => source.extend_from_slice(b"[-]"),
+                // Loops that stay within the row.
+                2 if at == 1 && spread == 1 => source.extend_from_slice(self.pick(&[
+                    &b"[->+>++<<]"[..],
+                    b"[->[->+>+<<]>>[-<<+>>]<<<]",
+                    b"[>[->+<]<-]",
+                ])),
+                _ => {
+                    let to = (1 + self.below(4) as isize - at) * spread;
+                    if to != 0 {
+                        source.extend_from_slice(b"[-");
+                        self.shift(to, source);
+                        self.repeat(b"++-", source);
+                        self.shift(-to, source);
+                        source.push(b']');
+                    }
+                }
+            }
+            self.shift(-at * spread, source);
+        }
+        source.push(b']');
+    }
+
+    /// Changes to a few cells, some of them on the way of the searches around
+    /// them. Leaves the pointer where it was.
+    fn changes(&mut self, stride: isize, source: &mut Vec<u8>) {
+        for _ in 0..self.below(4) {
+            let near = self.pick(&[-2, -1, 1, 2]);
+            let by = self.pick(&[0, 0, stride, -stride, -2 * stride, near, stride + near]);
+            self.shift(by, source);
+            source.extend_from_slice(self.pick(&[
+                &b"+"[..],
+                b"+",
+                b"-",
+                b"++",
+                b"[-]",
+                b"[-]+",
+                b"[->+<]",
+                b"[-<<+>>]",
+            ]));
+            self.shift(-by, source);
+        }
+    }
+
+    /// Searches back and forth along a row of cells, with changes in between,
+    /// often in a loop that ends where it began.
+    fn row(&mut self, source: &mut Vec<u8>) {
+        let stride = self.pick(&[-9, -3, -2, -1, 1, 2, 3, 4, 9]);
+        let looped = self.below(3) > 0;
+        if looped {
+            source.push(b'[');
+        }
+        for _ in 0..1 + self.below(2) {
+            let start = self.pick(&[0, 0, stride, 1]);
+            self.shift(start, source);
+            source.push(b'[');
+            match self.below(4) {
+                // A loop that fills the cells it passes.
+                0 => source.extend_from_slice(b"[-]+"),
+                1 => {
+                    self.shift(1, source);
+                    source.push(b'+');
+                    self.shift(-1, source);
+                }
+                _ => {}
+            }
+            self.shift(stride, source);
+            source.push(b']');
+            if self.below(2) == 0 {
+                self.changes(stride, source);
+            }
+            let back = self.pick(&[0, -stride, -stride, -2 * stride, -3 * stride]);
+            self.shift(back, source);
+            source.push(b'[');
+            if self.below(3) == 0 {
+                // Move a value from each stop to the one before.
+                let cell = self.pick(&[1, 1, 2, -1]);
+                self.shift(cell, source);
+                source.extend(b"[-");
+                self.shift(stride, source);
+                source.push(b'+');
+                self.shift(-stride, source);
+                source.push(b']');
+                self.shift(-cell, source);
+            }
+            self.shift(-stride, source);
+            source.push(b']');
+            self.changes(stride, source);
+        }
+        if looped {
+            let shift = self.pick(&[stride, stride, stride, 0, 1]);
+            self.shift(shift, source);
+            source.extend_from_slice(self.pick(&[&b"-"[..], b"-", b"-", b"+", b""]));
+            source.push(b']');
+        }
+    }
+
     fn commands(&mut self, depth: usize, source: &mut Vec<u8>) {
         for _ in 0..1 + self.below(8) {
             match self.below(12) {
@@ -198,6 +365,163 @@ fn shortcuts_change_nothing_about_random_programs() {
     assert!(stopped > PROGRAMS / 20, "only {stopped} left the tape");
     assert!(compared - stopped > PROGRAMS / 5, "{stopped} left the tape");
     println!("{compared} programs ended, {stopped} of them by leaving the tape");
+}
+
+/// The random numbers to begin with and how many programs to run. For a longer
+/// search than the usual one, set `SEED` and `PROGRAMS`.
+fn start(seed: u64) -> (Random, usize) {
+    let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
+    let random = Random(seed + number("SEED").unwrap_or(0));
+    let programs = number("PROGRAMS").map_or(PROGRAMS, |n| n as usize);
+    (random, programs)
+}
+
+/// Runs random pieces of a program somewhere on a filled tape and prints what's
+/// around the pointer when they end.
+fn compare_pieces(seed: u64, piece: impl Fn(&mut Random, &mut Vec<u8>)) {
+    let (mut random, programs) = start(seed);
+    let (mut compared, mut stopped) = (0, 0);
+    for _ in 0..programs {
+        let size = random.pick(&[4, 12, 40, 40, 150, 150, 400]);
+        let settings = Settings {
+            cell_size: random.pick(&[
+                CellSize::Bits8,
+                CellSize::Bits8,
+                CellSize::Bits16,
+                CellSize::Bits32,
+            ]),
+            tape: NonZeroUsize::new(size).unwrap(),
+            wrap: random.below(4) == 0,
+            ..Settings::default()
+        };
+        // Fill the tape, then start somewhere on it. How many cells hold 0
+        // decides whether searches are short or long.
+        let mut source = b",>".repeat(size - 1);
+        source.extend(b"<".repeat(1 + random.below(size - 1)));
+        // A loop on its own is watched for a while before it runs in one go,
+        // but not one inside another. This one goes around while there's input.
+        let inside = random.below(4) > 0;
+        if inside {
+            source.extend_from_slice(b"[-]+[,");
+        }
+        for _ in 0..1 + random.below(2) {
+            piece(&mut random, &mut source);
+        }
+        if inside {
+            source.extend_from_slice(b",]");
+        }
+        source.extend_from_slice(b"+.->.>.>.>.<<<<<.<.<.<.");
+        let zeros = random.pick(&[0, 2, 5, 30]);
+        let more = random.pick(&[0, 1, 4]);
+        let input: Vec<u8> = (0..size + more)
+            .map(|_| match random.below(zeros + 1) {
+                0 if zeros > 0 => 0,
+                _ => random.pick(&[1, 1, 1, 2, 3, 255]),
+            })
+            .collect();
+        let Some(ending) = compare(&source, &input, &settings, 8_000) else {
+            continue;
+        };
+        compared += 1;
+        stopped += usize::from(ending != Ending::Finished);
+    }
+    assert!(compared > programs / 3, "only {compared} programs ended");
+    assert!(compared - stopped > programs / 8, "{stopped} left the tape");
+    println!("{compared} programs ended, {stopped} of them by leaving the tape");
+}
+
+#[test]
+fn small_loops_run_in_one_go_like_their_commands() {
+    compare_pieces(0x736d_616c_6c6c_6f70, |random, source| {
+        random.small_loop(2, source)
+    });
+}
+
+#[test]
+fn searches_along_a_row_find_the_same_cells_with_every_shortcut() {
+    compare_pieces(0x726f_7773_6f66_6365, |random, source| random.row(source));
+}
+
+/// Each of these needs a check that is easy to forget: a move beyond the cells
+/// that a loop changes, or a search whose way has changed since.
+#[test]
+fn loops_with_a_catch_run_like_their_commands() {
+    let loops: &[&[u8]] = &[
+        // More moves than the change itself needs.
+        b"[-<+<>]",
+        b"[->+>><<]",
+        b"[[>>]>><<]",
+        b"[[<]<>]",
+        // Ways back over cells that have changed.
+        b"[<]+>-<[>]",
+        b"[>]+<-<-[<]",
+        b"[[>]+[<]>-]",
+        b"[->[>]+[<]>]",
+        b"[->>[>]<+<[<]]",
+        b"[->[>]<+<[<]>]",
+        b"[->[>]>+<<[<]>]",
+        b"[[>]+[<]>->[-]<]",
+        b"[[>]<[-]>+<<[<]>-]",
+        // Two ways out and two ways back.
+        b"[-[>]>[>]<[-]+[<]<[<]>]",
+        b"[-[>]>[>]+[<]<+[<]>]",
+        b"[-[>]>>[>]+[<]<[<]>]",
+        // Values that move along the way of a search.
+        b"[>]<[>[-<+>]<<]",
+        b"[<<<]<<<>>>>>>[>[-<<<+>>>]>>]",
+        b"[>>>]>>><<<<<<[<[->>>+<<<]<<]",
+        b"[>]<<>[>[->+<]<<]",
+        b"[<<]<<>>>>[<[-<<+>>]>>>]",
+        // Digits, counted level by level.
+        b"[->+<[->+<[->+<[-]>>+<<]]]",
+        b"[->+<[->+<[->+<[>[>]+[<]>[-]<]]]]",
+        b"[->+>-<<[->+>-<<[->+>-<<[[-]>>[>]<[-]<[<]]]]]",
+    ];
+    compare_pieces(0x6361_7463_6865_7321, |random, source| {
+        source.extend_from_slice(random.pick(loops));
+    });
+}
+
+/// Some shortcuts only begin once a loop has run many times, and then depend on
+/// what it did before. So these loops run again and again with other values.
+#[test]
+fn loops_that_run_often_are_remembered_correctly() {
+    let (mut random, programs) = start(0x6d65_6d6f_7279_2121);
+    // Each of these runs its loop a hundred times.
+    let programs = programs / 20;
+    let mut compared = 0;
+    for _ in 0..programs {
+        // The cells are next to each other or further apart.
+        let spread = random.pick(&[1, 1, 3]);
+        let settings = Settings {
+            cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+            tape: NonZeroUsize::new(random.pick(&[17, 18, 20, 40])).unwrap(),
+            ..Settings::default()
+        };
+        // Each round reads the values of five cells, runs the loop on them and
+        // prints what it leaves. Doubling a value before that gives larger
+        // cells some that differ only in their higher bits.
+        let (next, back) = (">".repeat(spread), "<".repeat(5 * spread));
+        let mut source = b",[".to_vec();
+        source.extend(format!("{next},").repeat(5).bytes());
+        source.extend_from_slice(random.pick(&[&b""[..], b">[-]<[->++<]>[-<+>]<"]));
+        source.extend(format!("{back}{next}").bytes());
+        random.counted_loop(spread as isize, &mut source);
+        source.extend(format!(".{next}").repeat(4).bytes());
+        // The last cell also shows whether there's anything in its higher bits.
+        source.extend(format!(".[[-]+.-]{back}-]").bytes());
+        // Few different values, so they come together again.
+        let rounds = 100;
+        let values: Vec<[u8; 2]> = (0..5)
+            .map(|_| random.pick(&[[0, 1], [0, 128], [3, 3], [7, 7], [2, 7], [9, 200]]))
+            .collect();
+        let mut input = vec![rounds];
+        for _ in 0..rounds {
+            input.extend(values.iter().map(|&choices| random.pick(&choices)));
+        }
+        compared += usize::from(compare(&source, &input, &settings, 300_000).is_some());
+    }
+    assert!(compared > programs / 2, "only {compared} programs ended");
 }
 
 #[test]

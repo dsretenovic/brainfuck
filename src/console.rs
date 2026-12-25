@@ -4,7 +4,7 @@
 //! as soon as the program prints it and, on Windows, the two conversions its
 //! console needs.
 
-use std::io::{self, BufWriter, IsTerminal, LineWriter, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ pub fn output() -> Box<dyn Write> {
     let stdout = io::stdout();
     if !stdout.is_terminal() {
         match Blocks::new(stdout) {
-            Ok(blocks) => Box::new(LineWriter::new(blocks)),
+            Ok(blocks) => Box::new(Lines::new(blocks)),
             Err(_) => Box::new(io::stdout().lock()),
         }
     } else if cfg!(windows) {
@@ -34,7 +34,51 @@ pub fn output() -> Box<dyn Write> {
     }
 }
 
-/// LineWriter delivers whole lines here. A program may spend hours on
+/// Collects lines, like a `LineWriter`. Programs print a byte at a time, and
+/// for that this is a few times as fast.
+struct Lines<W> {
+    line: Vec<u8>,
+    output: W,
+}
+
+impl<W: Write> Lines<W> {
+    /// Longer lines go out in pieces.
+    const LONGEST: usize = 1024;
+
+    fn new(output: W) -> Self {
+        let line = Vec::with_capacity(Self::LONGEST);
+        Self { line, output }
+    }
+
+    fn pass_on(&mut self) -> io::Result<()> {
+        let written = self.output.write_all(&self.line);
+        self.line.clear();
+        written
+    }
+}
+
+impl<W: Write> Write for Lines<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes).map(|()| bytes.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for &byte in bytes {
+            self.line.push(byte);
+            if byte == b'\n' || self.line.len() == Self::LONGEST {
+                self.pass_on()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pass_on()?;
+        self.output.flush()
+    }
+}
+
+/// `Lines` delivers whole lines here. A program may spend hours on
 /// its next line, so even a partial block has to reach the reader promptly.
 struct Blocks<W: Write> {
     state: Arc<Mutex<io::Result<BufWriter<W>>>>,
@@ -197,7 +241,7 @@ mod tests {
     #[test]
     fn complete_lines_reach_the_reader_even_if_the_program_pauses() {
         let (sender, reader) = mpsc::channel();
-        let mut output = LineWriter::new(Blocks::new(Pipe(sender)).unwrap());
+        let mut output = Lines::new(Blocks::new(Pipe(sender)).unwrap());
         output.write_all(b"ready\nmore").unwrap();
         assert_eq!(
             reader.recv_timeout(Duration::from_secs(5)).unwrap(),
