@@ -40,6 +40,15 @@ cargo fmt --all --check && cargo clippy --all-targets --all-features --locked --
 - `tests/programs/` holds other people's programs under their own licenses. Keep
   them unchanged.
 
+## Benchmarks
+
+[Goals, evidence and instructions](tests/benchmarks/README.md) track the standard,
+heavy and short programs. Update the relevant goal when a measurement changes
+it. Keep JIT and non-JIT comparisons separate and identify the measured commit.
+The manifests list the programs and inputs. Run
+`python3 -B tests/benchmarks/report.py` to regenerate the catalog, tables, charts
+and README summaries, then `python3 -B tests/benchmarks/test_run.py` to check them.
+
 <!-- playbook:begin -->
 ## How work lands here
 
