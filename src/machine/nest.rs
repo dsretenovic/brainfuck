@@ -46,12 +46,12 @@ impl<'a, C: Cell> Shared<'a, C> {
 type Routine<C> = unsafe fn(&Nest, &[Routines<C>], *mut C, usize, usize, &mut Shared<C>) -> usize;
 
 /// A nest with the routine for its shape.
-pub(super) struct Routines<C> {
+pub(super) struct Routines<'a, C> {
     routine: Changing<Routine<C>>,
     /// The routine that does the work, if `routine` tries to avoid it.
-    plain: Routine<C>,
+    plain: Changing<Routine<C>>,
     /// The first of the cells to remember.
-    left: i32,
+    left: Changing<i32>,
     /// How often the loop ran, how much work that was, and how often it was
     /// remembered.
     runs: Changing<u32>,
@@ -59,7 +59,9 @@ pub(super) struct Routines<C> {
     hits: Changing<u32>,
     /// What a counted loop does, for each number of rounds.
     table: OnceCell<Box<Table>>,
-    pub nest: Nest,
+    /// How many rounds the steps still have to watch it, if it may repeat itself.
+    pub trials: Changing<u32>,
+    pub nest: &'a Nest,
 }
 
 /// The effect of some rounds of a counted loop on each of its cells: how many
@@ -102,8 +104,40 @@ impl Table {
     }
 }
 
-impl<C: Cell> Routines<C> {
-    pub fn new(nest: &Nest, cells: usize) -> Self {
+/// Chooses a loop's routine when it runs for the first time. Most loops of a
+/// large program never do.
+unsafe fn choose<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe {
+        let this = all.get_unchecked(nest.id);
+        this.choose(len);
+        (this.routine.get())(nest, all, cells, len, pointer, shared)
+    }
+}
+
+impl<'a, C: Cell> Routines<'a, C> {
+    pub fn new(nest: &'a Nest) -> Self {
+        Self {
+            routine: Changing::new(choose),
+            plain: Changing::new(choose),
+            left: Changing::new(0),
+            runs: Changing::new(0),
+            work: Changing::new(0),
+            hits: Changing::new(0),
+            table: OnceCell::new(),
+            trials: Changing::new(if nest.repeats { super::TRIAL } else { 0 }),
+            nest,
+        }
+    }
+
+    fn choose(&self, cells: usize) {
+        let nest = self.nest;
         let fits = nest.reach() < cells;
         let plain = if !fits {
             stand_aside
@@ -122,16 +156,9 @@ impl<C: Cell> Routines<C> {
         } else {
             plain
         };
-        Self {
-            routine: Changing::new(routine),
-            plain,
-            left: left.unwrap_or(0),
-            runs: Changing::new(0),
-            work: Changing::new(0),
-            hits: Changing::new(0),
-            table: OnceCell::new(),
-            nest: nest.clone(),
-        }
+        self.routine.set(routine);
+        self.plain.set(plain);
+        self.left.set(left.unwrap_or(0));
     }
 
     /// Runs the loop until its cell is 0, starting with a cell that isn't.
@@ -149,7 +176,7 @@ impl<C: Cell> Routines<C> {
         // and `new` made sure that a window is never longer than the tape.
         unsafe {
             (self.routine.get())(
-                &self.nest,
+                self.nest,
                 all,
                 cells.as_mut_ptr(),
                 cells.len(),
@@ -179,9 +206,9 @@ unsafe fn remember<C: Cell>(
 ) -> usize {
     unsafe {
         let this = all.get_unchecked(nest.id);
-        let first = pointer.wrapping_add_signed(this.left as isize);
+        let first = pointer.wrapping_add_signed(this.left.get() as isize);
         if first > len - LOCAL_CELLS {
-            return (this.plain)(nest, all, cells, len, pointer, shared);
+            return (this.plain.get())(nest, all, cells, len, pointer, shared);
         }
         let block = cells.add(first).cast::<Cells<C>>();
         let before = *block;
@@ -195,8 +222,8 @@ unsafe fn remember<C: Cell>(
             let dull = runs == TRIALS && this.work.get() < TRIALS * WORTH;
             let forgetful = runs == REVIEW && this.hits.get() < REVIEW / 2;
             if dull || forgetful {
-                this.routine.set(this.plain);
-                return (this.plain)(nest, all, cells, len, pointer, shared);
+                this.routine.set(this.plain.get());
+                return (this.plain.get())(nest, all, cells, len, pointer, shared);
             }
             if runs == REVIEW {
                 this.runs.set(TRIALS);
@@ -218,7 +245,7 @@ unsafe fn remember<C: Cell>(
             this.hits.set(this.hits.get() + 1);
             return pointer;
         }
-        let at = (this.plain)(nest, all, cells, len, pointer, shared);
+        let at = (this.plain.get())(nest, all, cells, len, pointer, shared);
         if at != LEFT {
             shared.memory[hash] = (id, before, *block);
         }
@@ -281,7 +308,7 @@ unsafe fn retrace<C: Cell>(
         if runs == REVIEW {
             this.runs.set(0);
             if this.hits.replace(0) < REVIEW / 8 {
-                this.routine.set(this.plain);
+                this.routine.set(this.plain.get());
             }
         }
         if left == C::default() {
@@ -301,7 +328,7 @@ unsafe fn retrace<C: Cell>(
             }
             return at;
         }
-        (this.plain)(nest, all, cells, len, at, r.shared)
+        (this.plain.get())(nest, all, cells, len, at, r.shared)
     }
 }
 
@@ -323,12 +350,12 @@ unsafe fn count_down<C: Cell>(
         this.work.set(this.work.get().saturating_add(rounds));
         if runs == TRIALS {
             this.routine.set(if this.work.get() < 2 * TRIALS {
-                this.plain
+                this.plain.get()
             } else {
                 look_up
             });
         }
-        (this.plain)(nest, all, cells, len, pointer, shared)
+        (this.plain.get())(nest, all, cells, len, pointer, shared)
     }
 }
 
@@ -345,7 +372,7 @@ unsafe fn look_up<C: Cell>(
         let left = pointer.wrapping_add_signed(nest.window.left as isize);
         let rounds = (*cells.add(pointer)).times(1) as usize;
         if left >= len - nest.window.span as usize || rounds >= 256 {
-            return (this.plain)(nest, all, cells, len, pointer, shared);
+            return (this.plain.get())(nest, all, cells, len, pointer, shared);
         }
         let table = this.table.get_or_init(|| Table::of(nest).unwrap());
         let sums = table.sums.get_unchecked(rounds);
@@ -470,7 +497,7 @@ const UNWIND: u8 = 5;
 
 struct Runner<'a, 'b, C> {
     items: &'a [Item],
-    all: &'a [Routines<C>],
+    all: &'a [Routines<'a, C>],
     cells: *mut C,
     len: usize,
     pointer: usize,
@@ -691,7 +718,7 @@ impl<C: Cell> Runner<'_, '_, C> {
     unsafe fn slide(&mut self, i: usize, start: usize) -> bool {
         unsafe {
             let by = self.item(i).from as isize;
-            let nest = &self.all.get_unchecked(self.item(i + 1).index as usize).nest;
+            let nest = self.all.get_unchecked(self.item(i + 1).index as usize).nest;
             let from = nest.items[0].from as isize;
             let window = nest.window;
             // The other loop may be too long for the tape at all.
@@ -756,7 +783,7 @@ impl<C: Cell> Runner<'_, '_, C> {
             if *self.cell(0) != C::default() {
                 let inner = self.all.get_unchecked(index as usize);
                 self.pointer = (inner.routine.get())(
-                    &inner.nest,
+                    inner.nest,
                     self.all,
                     self.cells,
                     self.len,

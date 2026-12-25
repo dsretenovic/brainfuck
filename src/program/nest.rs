@@ -1077,6 +1077,8 @@ pub(crate) struct Block {
     pub window: Window,
     /// How far it moves the pointer.
     pub shift: i32,
+    /// The length of its longest window.
+    pub reach: usize,
 }
 
 impl Block {
@@ -1094,6 +1096,8 @@ impl Block {
         link(&mut b.items, nests);
         let (mut kinds, items): (Vec<_>, Vec<_>) = b.items.into_iter().unzip();
         kinds.push(Kind::None);
+        let windows = items.iter().map(|item: &Item| item.window.span);
+        let reach = windows.fold(b.first.span, u32::max) as usize;
         Some(Self {
             start: steps.start,
             end: steps.end,
@@ -1102,13 +1106,8 @@ impl Block {
             items,
             window: b.first,
             shift,
+            reach,
         })
-    }
-
-    /// The length of its longest window.
-    pub fn reach(&self) -> usize {
-        let windows = self.items.iter().map(|item| item.window.span);
-        windows.fold(self.window.span, u32::max) as usize
     }
 }
 

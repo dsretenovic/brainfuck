@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// Standard input, as the program reads it.
 pub fn input() -> Box<dyn Read> {
-    let stdin = io::stdin().lock();
+    let stdin = stdin();
     if cfg!(windows) && stdin.is_terminal() {
         Box::new(LineFeeds(stdin))
     } else {
@@ -21,16 +21,76 @@ pub fn input() -> Box<dyn Read> {
 /// A terminal sees each byte immediately. On a pipe or file, group short
 /// lines into blocks, still flushing before input, on exit and on errors.
 pub fn output() -> Box<dyn Write> {
-    let stdout = io::stdout();
+    let stdout = stdout();
     if !stdout.is_terminal() {
-        match Blocks::new(stdout) {
-            Ok(blocks) => Box::new(Lines::new(blocks)),
-            Err(_) => Box::new(io::stdout().lock()),
-        }
+        Box::new(Lines::new(Blocks::new(stdout)))
     } else if cfg!(windows) {
-        Box::new(Text::new(Immediate(stdout.lock())))
+        Box::new(Text::new(Immediate(stdout)))
     } else {
-        Box::new(Immediate(stdout.lock()))
+        Box::new(Immediate(stdout))
+    }
+}
+
+#[cfg(not(unix))]
+use std::io::{stdin, stdout};
+
+#[cfg(unix)]
+fn stdin() -> Standard {
+    Standard::new(0)
+}
+
+#[cfg(unix)]
+fn stdout() -> Standard {
+    Standard::new(1)
+}
+
+/// Standard input or output without the lock and the buffer that the standard
+/// library adds. A program has its own buffers, and setting up a lock takes a
+/// noticeable part of a short run.
+#[cfg(unix)]
+struct Standard(std::mem::ManuallyDrop<std::fs::File>);
+
+#[cfg(unix)]
+impl Standard {
+    fn new(descriptor: std::os::fd::RawFd) -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: standard input and output stay open until the process ends,
+        // and `ManuallyDrop` keeps this from closing them.
+        Self(std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_fd(descriptor)
+        }))
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.0.is_terminal()
+    }
+
+    /// Whoever started turbofuck may have closed it. The standard library then
+    /// reads nothing and drops what's written, and so does this.
+    fn unless_closed(result: io::Result<usize>, count: usize) -> io::Result<usize> {
+        const CLOSED: i32 = 9;
+        match result {
+            Err(error) if error.raw_os_error() == Some(CLOSED) => Ok(count),
+            result => result,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Read for Standard {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        Self::unless_closed(self.0.read(buffer), 0)
+    }
+}
+
+#[cfg(unix)]
+impl Write for Standard {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Self::unless_closed(self.0.write(bytes), bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -81,18 +141,42 @@ impl<W: Write> Write for Lines<W> {
 /// `Lines` delivers whole lines here. A program may spend hours on
 /// its next line, so even a partial block has to reach the reader promptly.
 struct Blocks<W: Write> {
-    state: Arc<Mutex<io::Result<BufWriter<W>>>>,
-    ready: mpsc::SyncSender<()>,
+    /// Where the first lines go, one by one.
+    direct: Option<W>,
+    /// How many more of them there can be.
+    left: u32,
+    shared: Option<Shared<W>>,
 }
 
-impl<W: Write + Send + 'static> Blocks<W> {
-    fn new(output: W) -> io::Result<Self> {
+/// A block that a worker writes when the program doesn't fill it soon.
+struct Shared<W: Write> {
+    state: Arc<Mutex<io::Result<BufWriter<W>>>>,
+    /// Tells the worker that there's something to write.
+    ready: Option<mpsc::SyncSender<()>>,
+}
+
+impl<W: Write> Blocks<W> {
+    /// Starting the worker takes as long as writing about this many lines, and
+    /// many programs print fewer.
+    const DIRECT: u32 = 32;
+
+    fn new(output: W) -> Self {
+        Self {
+            direct: Some(output),
+            left: Self::DIRECT,
+            shared: None,
+        }
+    }
+}
+
+impl<W: Write + Send + 'static> Shared<W> {
+    fn new(output: W) -> Self {
         let state = Arc::new(Mutex::new(Ok(BufWriter::new(output))));
         let shared = Arc::clone(&state);
         // Sleep only when there is output. Dropping the sender ends the
         // worker. The final flush in machine::run is synchronous.
         let (ready, timer) = mpsc::sync_channel(1);
-        std::thread::Builder::new().spawn(move || {
+        let worker = std::thread::Builder::new().spawn(move || {
             while timer.recv().is_ok() {
                 std::thread::sleep(Duration::from_millis(10));
                 let mut state = shared.lock().unwrap();
@@ -104,12 +188,13 @@ impl<W: Write + Send + 'static> Blocks<W> {
                     break;
                 }
             }
-        })?;
-        Ok(Self { state, ready })
+        });
+        let ready = worker.is_ok().then_some(ready);
+        Self { state, ready }
     }
 }
 
-impl<W: Write> Blocks<W> {
+impl<W: Write> Shared<W> {
     fn with_buffer<T>(&self, f: impl FnOnce(&mut BufWriter<W>) -> io::Result<T>) -> io::Result<T> {
         let mut state = self.state.lock().unwrap();
         match &mut *state {
@@ -120,23 +205,45 @@ impl<W: Write> Blocks<W> {
             }
         }
     }
-}
 
-impl<W: Write> Write for Blocks<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
         self.with_buffer(|buffer| {
             let empty = buffer.buffer().is_empty();
             let count = buffer.write(bytes)?;
-            if empty && !buffer.buffer().is_empty() {
+            match &self.ready {
                 // An outstanding notification covers the new bytes too.
-                let _ = self.ready.try_send(());
+                Some(ready) if empty && !buffer.buffer().is_empty() => drop(ready.try_send(())),
+                Some(_) => {}
+                None => buffer.flush()?,
             }
             Ok(count)
         })
     }
+}
+
+impl<W: Write + Send + 'static> Write for Blocks<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.left == 0
+            && let Some(output) = self.direct.take()
+        {
+            self.shared = Some(Shared::new(output));
+        }
+        match (&mut self.direct, &self.shared) {
+            (Some(output), _) => {
+                self.left -= 1;
+                output.write(bytes)
+            }
+            (None, Some(shared)) => shared.write(bytes),
+            (None, None) => unreachable!("the output is in one of them"),
+        }
+    }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.with_buffer(Write::flush)
+        match (&mut self.direct, &self.shared) {
+            (Some(output), _) => output.flush(),
+            (None, Some(shared)) => shared.with_buffer(Write::flush),
+            (None, None) => unreachable!("the output is in one of them"),
+        }
     }
 }
 
@@ -241,23 +348,32 @@ mod tests {
     #[test]
     fn complete_lines_reach_the_reader_even_if_the_program_pauses() {
         let (sender, reader) = mpsc::channel();
-        let mut output = Lines::new(Blocks::new(Pipe(sender)).unwrap());
-        output.write_all(b"ready\nmore").unwrap();
-        assert_eq!(
-            reader.recv_timeout(Duration::from_secs(5)).unwrap(),
-            b"ready\n"
-        );
+        let next = || reader.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut output = Lines::new(Blocks::new(Pipe(sender)));
+        // The first lines go out one by one, later ones when the worker wakes.
+        for _ in 0..Blocks::<Pipe>::DIRECT {
+            output.write_all(b"ready\nmo").unwrap();
+            assert_eq!(next(), b"ready\n");
+            output.write_all(b"re\n").unwrap();
+            assert_eq!(next(), b"more\n");
+        }
+        output.write_all(b"unfinished").unwrap();
         output.flush().unwrap();
-        assert_eq!(
-            reader.recv_timeout(Duration::from_secs(5)).unwrap(),
-            b"more"
-        );
-        drop(reader);
-        output.write_all(b"closed\n").unwrap();
-        assert_eq!(
-            output.flush().unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
+        assert_eq!(next(), b"unfinished");
+    }
+
+    #[test]
+    fn a_reader_that_left_is_noticed_with_and_without_the_worker() {
+        for lines in [0, Blocks::<Pipe>::DIRECT] {
+            let (sender, reader) = mpsc::channel();
+            let mut output = Blocks::new(Pipe(sender));
+            for _ in 0..lines {
+                output.write_all(b"line\n").unwrap();
+            }
+            drop(reader);
+            let stopped = output.write_all(b"closed\n").and_then(|()| output.flush());
+            assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 
     /// What a console shows for these writes, one after the other.

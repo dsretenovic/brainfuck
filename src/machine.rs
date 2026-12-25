@@ -137,23 +137,8 @@ fn interpret<C: Cell, const RECORD: bool>(
     let nests: Vec<_> = if RECORD {
         Vec::new()
     } else {
-        let size = tape.cells.len();
         let nests = program.nests.iter();
-        nests.map(|n| nest::Routines::<C>::new(n, size)).collect()
-    };
-    // Loops that may repeat themselves are watched for a while.
-    let mut trials: Vec<u32> = if RECORD {
-        Vec::new()
-    } else {
-        let watched = |nest: &Nest| matches!(program.steps[nest.end].action, Action::Repeat { .. });
-        let nests = program.nests.iter();
-        nests
-            .map(|nest| if watched(nest) { 0 } else { TRIAL })
-            .collect()
-    };
-    let blocks: Vec<_> = {
-        let size = tape.cells.len();
-        program.blocks.iter().map(|b| b.reach() < size).collect()
+        nests.map(nest::Routines::<C>::new).collect()
     };
     let mut shared = nest::Shared::new(program);
     // Bound speculative work even when a nested loop runs for a long time.
@@ -256,9 +241,11 @@ fn interpret<C: Cell, const RECORD: bool>(
                     }
                 } else if *cell != zero {
                     // A loop that never repeats itself runs as a nest instead.
-                    let native = trials.get(nest).is_some_and(|&n| n >= TRIAL);
-                    if native {
-                        let at = nests[nest].run(&nests, &mut tape.cells, pointer, &mut shared);
+                    let watched = nests.get(nest);
+                    if let Some(nest) = watched
+                        && nest.trials.get() == 0
+                    {
+                        let at = nest.run(&nests, &mut tape.cells, pointer, &mut shared);
                         next = if at == nest::LEFT {
                             pointer = shared.pointer;
                             shared.step
@@ -270,8 +257,12 @@ fn interpret<C: Cell, const RECORD: bool>(
                         continue;
                     }
                     let repeated = cache.repeat(program, start, &mut tape.cells[pointer..]);
-                    if let Some(trials) = trials.get_mut(nest) {
-                        *trials = if repeated { 0 } else { *trials + 1 };
+                    if let Some(nest) = watched {
+                        nest.trials.set(if repeated {
+                            TRIAL
+                        } else {
+                            nest.trials.get() - 1
+                        });
                     }
                 }
                 if tape.cells[pointer] != zero {
@@ -284,7 +275,7 @@ fn interpret<C: Cell, const RECORD: bool>(
                 let nest = &program.nests[index];
                 next = if *cell == zero {
                     nest.next
-                } else if RECORD || trials[index] < TRIAL {
+                } else if RECORD || nests[index].trials.get() > 0 {
                     nest.start + 1
                 } else {
                     let at = nests[index].run(&nests, &mut tape.cells, pointer, &mut shared);
@@ -301,7 +292,7 @@ fn interpret<C: Cell, const RECORD: bool>(
             }
             Action::Block(index) => {
                 let block = &program.blocks[index];
-                let at = if RECORD || !blocks[index] {
+                let at = if RECORD || block.reach >= tape.cells.len() {
                     shared.pointer = pointer;
                     shared.step = next;
                     nest::LEFT
