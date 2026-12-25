@@ -25,7 +25,7 @@ use crate::machine::{CellSize, DEFAULT_TAPE, Eof, Settings};
 
 /// The repo's GitHub description as a sentence: bfi's help and its repo
 /// describe it in the same words.
-pub const DESCRIPTION: &str = "Brainfuck interpreter written in Rust.";
+pub const DESCRIPTION: &str = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
 
 /// Far more than any program needs, and still little enough for one computer.
 const LONGEST_TAPE: usize = 1_000_000_000;

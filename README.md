@@ -3,9 +3,20 @@
 [![CI](https://github.com/dsretenovic/brainfuck/actions/workflows/playbook.yml/badge.svg)](https://github.com/dsretenovic/brainfuck/actions/workflows/playbook.yml)
 [![Latest release](https://img.shields.io/github/v/release/dsretenovic/brainfuck)](https://github.com/dsretenovic/brainfuck/releases/latest)
 
-Brainfuck interpreter written in Rust.
+The fastest of seven Rust Brainfuck interpreters on all 12 benchmarks.
+---------------------------------------------------------------------
+
+`bfi` runs Brainfuck on macOS, Linux and Windows without a JIT. On an Apple M5 Pro, it ran Mandelbrot in **847 ms**. Across [all 12 programs](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks), its median times added up to **3.41 seconds**, compared with **6.12 seconds** for the runner-up, `bropt`.
 
 ## Install
+
+The 1.1.0 release predates the [optimizations measured here](https://github.com/dsretenovic/brainfuck/pull/22). To run the code on `main`, install from source with Rust 1.88 or newer.
+
+```sh
+cargo install --git https://github.com/dsretenovic/brainfuck --locked brainfuck-bfi
+```
+
+For the latest published release, use your package manager.
 
 ```sh
 brew install dsretenovic/tap/brainfuck   # Homebrew, on macOS or Linux
@@ -35,7 +46,7 @@ bfi program.bf < input.txt   # give it a file as input
 generate | bfi -             # run a program that another command prints
 ```
 
-The file can have any name. A program reads what you type unless its input comes from a file or a pipe; Ctrl-D ends the input (Ctrl-Z on Windows). PowerShell has no `<`, so use `cmd /c "bfi program.bf < input.txt"` there.
+The file can have any name. A program reads what you type unless its input comes from a file or a pipe. Ctrl-D ends the input (Ctrl-Z on Windows). PowerShell has no `<`, so use `cmd /c "bfi program.bf < input.txt"` there.
 
 ## How programs run
 
@@ -65,14 +76,23 @@ The exit status is 0 when the program reaches its end, 1 when it can't be read o
 
 ## Performance
 
-On an Apple M5 Pro, bfi 1.1.0 had the **lowest total time among five Rust interpreters** running without a JIT. Across all 12 programs, the medians added up to 5.54 seconds for bfi and 6.20 for bropt. bfi won Counter, Long and SelfInt, and bropt won the other nine. The comparison includes Long, where bfi writes one raw byte and bropt and brust encode the same value as UTF-8.
+**12 programs, 12 wins.** We compared [`bfi` at `060f7c9`](https://github.com/dsretenovic/brainfuck/commit/060f7c9cb5b5b34c55b58f405022b3ca3e93eba9) with six other Rust interpreters running without a JIT. Each time below is the median of five runs after one warm-up, including startup, parsing and output.
 
-[See the timings, how the ranking changes without Counter, and how to reproduce the comparison](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks).
+| Program | bfi | Next fastest | bfi 1.1.0 |
+| --- | ---: | ---: | ---: |
+| Mandelbrot | **847.23 ms** | 895.51 ms (bropt) | 1,309.17 ms |
+| Sudoku | **381.14 ms** | 420.89 ms (bropt) | 717.36 ms |
+| Factor | **879.95 ms** | 1,030.12 ms (bropt) | 1,727.98 ms |
+| EasyOpt | **2.66 ms** | 28.21 ms (brust) | 34.65 ms |
+
+On the Apple M5 Pro, this build took **37.5% less time** than the published 1.1.0 release across the suite and produced identical output on every program. Other programs and processors can give different rankings.
+
+[All timings and reproduction steps](https://github.com/dsretenovic/brainfuck/tree/main/tests/benchmarks) · [Raw samples](https://github.com/dsretenovic/brainfuck/blob/main/tests/benchmarks/results.csv)
 
 ## Development
 
 ```sh
-cargo run -- program.bf
+cargo run --release --locked -- program.bf
 cargo test
 ```
 
