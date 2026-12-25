@@ -211,6 +211,7 @@ fn moving_off_the_tape_stops_at_the_exact_command() {
     };
     assert_eq!(after(">", &tape(1)), 0);
     assert_eq!(after(">>>>>>>", &tape(5)), 4);
+    assert_eq!(after(">> and\n>>", &tape(4)), 8, "the last of joined moves");
     assert_eq!(after("+[>+]", &tape(5)), 2);
     assert_eq!(after("+[->>+<<]>", &tape(2)), 4);
     assert_eq!(after("+[->>+<<]>", &tape(1)), 3);

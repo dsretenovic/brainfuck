@@ -228,12 +228,10 @@ impl<C: Cell> Run<'_, '_, '_, C> {
         } = place;
         let zero = C::default();
         // Finding it takes a while, and nobody asks where an experiment ended.
-        let offset = |step| {
-            if MODE == RECORD {
-                0
-            } else {
-                program.offset(step)
-            }
+        let stop = |edge: Edge, step| match edge {
+            _ if MODE == RECORD => Stop::BeforeTape(0),
+            Edge::Left(moves) => Stop::BeforeTape(program.offset(step, moves)),
+            Edge::Right(moves) => Stop::AfterTape(program.offset(step, moves)),
         };
         let mut step = program.steps.get(next);
         // Goes on after a routine that couldn't do all of its work. The next
@@ -285,7 +283,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
             }
             pointer = tape
                 .shift(pointer, by as isize)
-                .map_err(|edge| edge.stop(offset(next)))?;
+                .map_err(|edge| stop(edge, next))?;
             let cell = &mut tape.cells[pointer];
             match action {
                 Action::Stay => {}
@@ -312,7 +310,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                     *cell = cell.plus(amount);
                     pointer = tape
                         .shift(pointer, shift as isize)
-                        .map_err(|e| e.stop(offset(next + 1)))?;
+                        .map_err(|edge| stop(edge, next + 1))?;
                     if tape.cells[pointer] != zero {
                         next = start as usize + 1;
                         step = program.steps.get(next);
@@ -326,7 +324,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                     let stride = program.steps[turn].by as isize;
                     let at = tape
                         .scan(pointer, stride, 0)
-                        .map_err(|e| e.stop(offset(turn)))?;
+                        .map_err(|edge| stop(edge, turn))?;
                     tape.cells[at] = zero.plus(change);
                     // The outward scan proved every preceding cell on this
                     // stride nonzero. The return scan may start where we did.
@@ -343,7 +341,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                     let stride = program.steps[end].by as isize;
                     pointer = tape
                         .scan(pointer, stride, change)
-                        .map_err(|edge| edge.stop(offset(end)))?;
+                        .map_err(|edge| stop(edge, end))?;
                     next = end + 1;
                     step = program.steps.get(next);
                     continue;
@@ -418,7 +416,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                     *cell = cell.plus(amount);
                     pointer = tape
                         .shift(pointer, shift as isize)
-                        .map_err(|e| e.stop(offset(next + 1)))?;
+                        .map_err(|edge| stop(edge, next + 1))?;
                     if tape.cells[pointer] != zero {
                         another_round!(nest as usize);
                     }
@@ -612,15 +610,6 @@ struct Tape<C> {
 enum Edge {
     Left(usize),
     Right(usize),
-}
-
-impl Edge {
-    fn stop(self, offset: usize) -> Stop {
-        match self {
-            Self::Left(moves) => Stop::BeforeTape(offset + moves),
-            Self::Right(moves) => Stop::AfterTape(offset + moves),
-        }
-    }
 }
 
 impl<C: Cell> Tape<C> {

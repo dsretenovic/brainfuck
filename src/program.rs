@@ -351,12 +351,16 @@ impl<'a> Program<'a> {
         }
     }
 
-    /// Where a step starts in the source. Only an error message needs this, so
-    /// it's worth reading the source again instead of keeping it for all steps.
-    pub fn offset(&self, step: usize) -> usize {
+    /// Where one of the moves of a step is in the source, after this many others.
+    /// Only an error message needs this, so it's worth reading the source again
+    /// instead of keeping it for all steps.
+    pub fn offset(&self, step: usize, moves: usize) -> usize {
         let mut offsets = Some(Vec::new());
         let _ = Self::read(self.source, &mut offsets);
-        offsets.map_or(0, |offsets| offsets[step])
+        let start = offsets.map_or(0, |offsets| offsets[step]);
+        let commands = self.source[start..].iter().enumerate();
+        let mut moved = commands.filter(|(_, byte)| matches!(byte, b'<' | b'>'));
+        start + moved.nth(moves).map_or(0, |(distance, _)| distance)
     }
 
     fn push(&mut self, step: Step, offset: usize, offsets: &mut Offsets) {
@@ -384,15 +388,23 @@ impl<'a> Program<'a> {
         }
     }
 
-    /// Joins moves only in the same direction and with nothing in between, so
-    /// a move off the tape can be traced to the exact command.
+    /// Joins moves only in the same direction, because the first of two others
+    /// can leave the tape.
     fn shift(&mut self, way: i32, count: usize, mut offset: usize, offsets: &mut Offsets) {
         let mut left = count;
         while left > 0 {
             let count = left.min(i32::MAX as usize);
             let by = way * count as i32;
-            let action = Action::Stay;
-            self.push(Step { by, action }, offset, offsets);
+            match self.steps.last_mut() {
+                Some(Step {
+                    by: before,
+                    action: Action::Stay,
+                }) if before.signum() == way && before.checked_add(by).is_some() => *before += by,
+                _ => {
+                    let action = Action::Stay;
+                    self.push(Step { by, action }, offset, offsets);
+                }
+            }
             offset += count;
             left -= count;
         }
@@ -767,7 +779,7 @@ mod tests {
         assert_eq!(steps("++ and -- more"), 1);
         assert_eq!(steps(">>>+"), 1, "a move joins the command after it");
         assert_eq!(steps("><"), 2, "the first move can leave the tape");
-        assert_eq!(steps("> >"), 2, "either move can be the one that does");
+        assert_eq!(steps("> and >"), 1, "both leave it at the same end");
     }
 
     #[test]
