@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroUsize;
 
-use crate::program::{Action, Program, Step, Transfer};
+use crate::program::{Action, Program, Step, Sweep, Transfer};
 
 /// How many bits a cell has. Its value wraps around at both ends.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -83,27 +83,50 @@ fn execute<C: Cell>(
     input: &mut dyn Read,
     output: &mut dyn Write,
 ) -> Result<(), Stop> {
+    interpret::<C, false>(
+        program,
+        settings.eof,
+        &mut Input::new(input),
+        output,
+        Tape::<C>::new(settings),
+        0,
+        &mut LoopCache::default(),
+    )
+}
+
+fn interpret<C: Cell, const RECORD: bool>(
+    program: &Program,
+    eof: Eof,
+    input: &mut Input,
+    output: &mut dyn Write,
+    mut tape: Tape<C>,
+    mut next: usize,
+    cache: &mut LoopCache<C>,
+) -> Result<(), Stop> {
     let zero = C::default();
-    let mut input = Input::new(input);
-    let mut tape = Tape::<C>::new(settings);
     let mut pointer = 0;
-    let mut next = 0;
-    let mut step = program.steps.first();
+    let mut step = program.steps.get(next);
+    // Bound speculative work even when a nested loop runs for a long time.
+    let mut budget = 65_536;
     // A jump fetches its own next step instead of sharing the fetch at the end
     // of the loop. That makes it a branch the processor can predict, where one
-    // shared fetch would wait for the cell every time: half the speed.
+    // shared fetch would wait for the cell every time.
     while let Some(&Step { by, action }) = step {
-        let moved = |tape: &Tape<C>, pointer| {
-            tape.shift(pointer, by)
-                .map_err(|edge| edge.stop(program.offset(next)))
-        };
-        pointer = moved(&tape, pointer)?;
+        if RECORD {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+        }
+        pointer = tape
+            .shift(pointer, by)
+            .map_err(|edge| edge.stop(program.offset(next)))?;
         let cell = &mut tape.cells[pointer];
         match action {
             Action::Stay => {}
             Action::Add(amount) => *cell = cell.plus(amount),
             Action::Output => output.write_all(&[cell.low_byte()]).map_err(Stop::Output)?,
-            Action::Input => match (input.next(output)?, settings.eof) {
+            Action::Input => match (input.next(output)?, eof) {
                 (Some(byte), _) => *cell = C::from(byte),
                 (None, Eof::Zero) => *cell = zero,
                 (None, Eof::MinusOne) => *cell = zero.plus(u32::MAX),
@@ -116,10 +139,56 @@ fn execute<C: Cell>(
                     continue;
                 }
             }
-            // A loop that only moves, such as `[>>]`, looks for a 0 right here.
-            Action::Close(start) if start + 1 == next => {
-                while tape.cells[pointer] != zero {
-                    pointer = moved(&tape, pointer)?;
+            Action::Set(value) => *cell = zero.plus(value),
+            Action::Scan { end, change } => {
+                let stride = program.steps[end].by;
+                pointer = tape
+                    .scan(pointer, stride, change)
+                    .map_err(|edge| edge.stop(program.offset(end)))?;
+                next = end + 1;
+                step = program.steps.get(next);
+                continue;
+            }
+            Action::Move { end, to } => {
+                if tape.distribute(pointer, [to as isize]) {
+                    next = end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+            }
+            Action::Split { end, first, second } => {
+                if tape.distribute(pointer, [first as isize, second as isize]) {
+                    next = end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+            }
+            Action::Sweep(index) => {
+                let sweep = &program.sweeps[index];
+                if tape.sweep(&mut pointer, sweep) {
+                    next = sweep.end + 1;
+                    step = program.steps.get(next);
+                    continue;
+                }
+                // At an edge, execute the original steps to handle wrapping
+                // or report exactly which command left the tape.
+            }
+            Action::Repeat(start) => {
+                if RECORD {
+                    if Some(start) == cache.start {
+                        if pointer != 0 || *cell == zero {
+                            return Ok(());
+                        }
+                        cache.after.copy_from_slice(&tape.cells);
+                        cache.rounds += 1;
+                    }
+                } else if *cell != zero {
+                    cache.repeat(program, start, &mut tape.cells[pointer..]);
+                }
+                if tape.cells[pointer] != zero {
+                    next = start + 1;
+                    step = program.steps.get(next);
+                    continue;
                 }
             }
             Action::Close(start) => {
@@ -143,6 +212,68 @@ fn execute<C: Cell>(
         step = program.steps.get(next);
     }
     Ok(())
+}
+
+// A loop can revisit the same handful of cells many times before it
+// touches the rest of the tape. Keep one entry, and only attempt to
+// record after a long run of jumps back to the same loop. These limits
+// affect the cost of a miss, never what the program computes.
+const WINDOW: usize = 24;
+const WARMUP: usize = 4096;
+
+#[derive(Default)]
+struct LoopCache<C> {
+    start: Option<usize>,
+    visits: usize,
+    before: [C; WINDOW],
+    after: [C; WINDOW],
+    rounds: usize,
+}
+
+impl<C: Cell> LoopCache<C> {
+    #[inline]
+    fn repeat(&mut self, program: &Program, start: usize, cells: &mut [C]) {
+        if self.start != Some(start) {
+            self.start = Some(start);
+            self.visits = 0;
+            self.rounds = 0;
+        }
+        self.visits = self.visits.saturating_add(1);
+        if self.visits < WARMUP {
+            return;
+        }
+        let Some(window) = cells.first_chunk_mut::<WINDOW>() else {
+            return;
+        };
+        if self.visits == WARMUP {
+            self.learn(program, start, window);
+        }
+        if self.rounds > 1 && *window == self.before {
+            *window = self.after;
+        }
+    }
+
+    /// Run the same interpreter on a private, non-wrapping tape. The parser
+    /// excludes I/O. Only complete rounds that returned to the starting cell
+    /// with a nonzero value are saved. A move beyond the window ends the
+    /// experiment, so replay cannot depend on cells outside the comparison.
+    #[cold]
+    fn learn(&mut self, program: &Program, start: usize, window: &[C; WINDOW]) {
+        self.before = *window;
+        let tape = Tape {
+            cells: window.to_vec(),
+            wrap: false,
+        };
+        let _ = interpret::<C, true>(
+            program,
+            Eof::Zero,
+            &mut Input::new(&mut io::empty()),
+            &mut io::sink(),
+            tape,
+            start + 1,
+            self,
+        );
+    }
 }
 
 /// A cell's value: an unsigned number that wraps around.
@@ -229,6 +360,108 @@ impl<C: Cell> Tape<C> {
         }
     }
 
+    /// Fast path for one or two destinations with unit multipliers.
+    #[inline]
+    fn distribute<const N: usize>(&mut self, at: usize, offsets: [isize; N]) -> bool {
+        if self.cells[at] == C::default() {
+            return true;
+        }
+        let targets = offsets.map(|d| at.wrapping_add_signed(d));
+        if targets.iter().any(|&to| to >= self.cells.len()) {
+            return false;
+        }
+        let value = std::mem::take(&mut self.cells[at]).times(1);
+        for to in targets {
+            self.cells[to] = self.cells[to].plus(value);
+        }
+        true
+    }
+
+    /// Test a block together so long searches can use vector instructions.
+    /// Leave the final move and any wrapping to the ordinary bounds check.
+    #[inline]
+    fn scan(&mut self, mut at: usize, stride: isize, change: u32) -> Result<usize, Edge> {
+        let zero = C::default();
+        if change != 0 {
+            while self.cells[at] != zero {
+                self.cells[at] = self.cells[at].plus(change);
+                at = self.shift(at, stride)?;
+            }
+            return Ok(at);
+        }
+        if self.cells[at] != zero {
+            match stride {
+                1 => at = self.skip::<1, 16>(at, true),
+                -1 => at = self.skip::<1, 16>(at, false),
+                2 => at = self.skip::<2, 31>(at, true),
+                -2 => at = self.skip::<2, 31>(at, false),
+                _ => {}
+            }
+            while self.cells[at] != zero {
+                at = self.shift(at, stride)?;
+            }
+        }
+        Ok(at)
+    }
+
+    #[inline]
+    fn skip<const STRIDE: usize, const WIDTH: usize>(&self, mut at: usize, right: bool) -> usize {
+        debug_assert_eq!(WIDTH, 15 * STRIDE + 1);
+        while let Some(chunk) = if right {
+            self.cells[at..].first_chunk::<WIDTH>()
+        } else {
+            self.cells[..=at].last_chunk::<WIDTH>()
+        } {
+            // Include both ends of the block. Use | so all 16 comparisons
+            // are independent, then find the exact cell one step at a time.
+            if (0..16).fold(false, |found, i| {
+                found | (chunk[i * STRIDE] == C::default())
+            }) {
+                break;
+            }
+            if right {
+                at += WIDTH - 1;
+            } else {
+                at -= WIDTH - 1;
+            }
+        }
+        at
+    }
+
+    /// Stay inside the loop while the whole next pass fits. Near an
+    /// edge the original steps take over from the current position.
+    #[inline]
+    fn sweep(&mut self, pointer: &mut usize, sweep: &Sweep) -> bool {
+        let mut at = *pointer;
+        let mut pass = |moves: &[(isize, isize)]| {
+            while self.cells[at] != C::default() {
+                if at.wrapping_add_signed(sweep.left) >= self.cells.len()
+                    || at.wrapping_add_signed(sweep.right) >= self.cells.len()
+                {
+                    *pointer = at;
+                    return false;
+                }
+                if let Some((by, change)) = sweep.add {
+                    let cell = &mut self.cells[at.wrapping_add_signed(by)];
+                    *cell = cell.plus(change);
+                }
+                for &(from, to) in moves {
+                    let value = std::mem::take(&mut self.cells[at.wrapping_add_signed(from)]);
+                    let cell = &mut self.cells[at.wrapping_add_signed(to)];
+                    *cell = cell.plus(value.times(1));
+                }
+                at = at.wrapping_add_signed(sweep.stride);
+            }
+            *pointer = at;
+            true
+        };
+        match sweep.moves.as_slice() {
+            [] => pass(&[]),
+            &[one] => pass(&[one]),
+            rest => pass(rest),
+        }
+    }
+
     /// Does a whole loop at once, or says it can't because the loop goes past
     /// an end of the tape.
     #[inline]
@@ -241,6 +474,9 @@ impl<C: Cell> Tape<C> {
         for &(distance, factor) in &transfer.adds {
             let cell = &mut self.cells[pointer.wrapping_add_signed(distance)];
             *cell = cell.plus(value.times(factor));
+        }
+        for &(distance, value) in &transfer.sets {
+            self.cells[pointer.wrapping_add_signed(distance)] = C::default().plus(value);
         }
         true
     }
@@ -280,5 +516,37 @@ impl<'a> Input<'a> {
         self.reader.consume(usize::from(byte.is_some()));
         self.ended = byte.is_none();
         Ok(byte)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_requires_the_same_loop_and_all_the_same_cells() {
+        let program = Program::parse(b"[-->+<]").unwrap();
+        let mut cache = LoopCache::<u8> {
+            start: Some(0),
+            visits: WARMUP - 1,
+            ..LoopCache::default()
+        };
+        let mut input = [0; WINDOW];
+        input[0] = 10;
+        let mut cells = input;
+        cache.repeat(&program, 0, &mut cells);
+        assert_eq!(cache.rounds, 4);
+        assert_eq!(&cells[..2], &[2, 4]);
+
+        cells = input;
+        cells[WINDOW - 1] = 1;
+        cache.repeat(&program, 0, &mut cells);
+        assert_eq!(&cells[..2], &[10, 0]);
+        cells = input;
+        cache.repeat(&program, 0, &mut cells);
+        assert_eq!(&cells[..2], &[2, 4]);
+        cells = input;
+        cache.repeat(&program, 1, &mut cells);
+        assert_eq!(cells, input);
     }
 }
