@@ -1,192 +1,215 @@
-"""Compare local release binaries on the programs and inputs from bropt."""
+"""Measure a non-JIT suite, one fresh process at a time."""
 
 import argparse
 import csv
+import datetime
+import hashlib
+import json
 import re
-import signal
+import selectors
 import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-
-REFERENCE = "turbofuck-1.0.1"
-COMPETITORS = {
-    # Its interpreter, with 8-bit cells and 0 at the end of input.
-    "tritium": ["tritium/tritium/bfi", "-r", "-b", "-z"],
-    "bropt": ["bropt/target/release/bropt"],
-    "brust": ["brust/target/release/brust"],
-    "bfrs": ["maneren/target/release/bfrs", "-m", "65536"],
-    "rbf": ["slerpyyy/target/release/rbf"],
-    "bfit": ["exploratory/bfit/target/release/bfit"],
-    "mdl": ["exploratory/mdl/target/release/brainfuck-interpreter"],
+HERE = Path(__file__).resolve().parent
+# Explicit interpreter-only builds. Do not add JIT commands to this roster.
+NON_JIT = {
+    "turbofuck": [],
+    "bffsree": [],
+    "bf-cpp": [],
+    "bf2run": ["-b"],
+    "bfi": [],
+    "brainforked": [],
+    "tritium": ["-r", "-b", "-z"],
+    "bropt": [],
+    "brust": [],
+    "bfrs": ["-m", "65536"],
+    "rbf": [],
+    "bfit": [],
+    "mdl": [],
 }
+TIMEOUT = 10
 
 
-def commands_for(root):
-    releases = root / "releases"
-    versions = {"1.0.0", "1.0.1", "1.1.0"}
-    for path in releases.glob("turbofuck-*"):
-        if match := re.fullmatch(r"turbofuck-(\d+\.\d+\.\d+)", path.name):
-            versions.add(match[1])
-
-    commands = {"turbofuck": [root / "candidate"]}
-    for version in sorted(versions, key=lambda v: tuple(map(int, v.split(".")))):
-        name = f"turbofuck-{version}"
-        binary = releases / name
-        reported = subprocess.check_output([binary, "--version"], text=True).strip()
-        if reported.split()[-1:] != [version]:
-            raise RuntimeError(f"{binary} reported {reported!r}")
-        commands[name] = [binary]
-    commands["naive-c"] = [root / "naive-c/naive"]
-    for name, (binary, *args) in COMPETITORS.items():
-        commands[name] = [root / binary, *args]
-    return commands
+def cases(suite):
+    manifest = "standard.csv" if suite == "standard" else "extended.csv"
+    with (HERE / manifest).open(newline="") as file:
+        return [row for row in csv.DictReader(file) if row.get("suite", "standard") == suite]
 
 
-def crashed(error):
-    if error.returncode == 101:
-        return b"panicked" in (error.stderr or b"")
-    return -error.returncode in {
-        signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGSEGV,
-    }
+def suite_digest(suite):
+    """Changing a workload, command or upstream revision invalidates old rankings."""
+    rows = cases(suite)
+    keys = {row["source"].split("/", 1)[0] for row in rows}
+    keys.update(source_key(k) for k in NON_JIT if k != "turbofuck")
+    with (HERE / "sources.csv").open(newline="") as file:
+        pins = [row for row in csv.DictReader(file) if row["key"] in keys]
+    spec = [rows, list(NON_JIT.items()), pins, TIMEOUT]
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
 
 
-def measure(name, command, program, data):
+def source_key(engine):
+    return "rdebath" if engine in ("bf2run", "tritium") else engine
+
+
+def checked(path, digest):
+    data = path.read_bytes() if path else b""
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"Unexpected content in {path}")
+    return data
+
+
+def read_prefix(args, cap):
+    """Time an endless program up to a fixed number of bytes. All use empty input."""
+    start = time.perf_counter_ns()
+    deadline = time.monotonic() + TIMEOUT
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                selector.register(process.stderr, selectors.EVENT_READ)
+                data = bytearray()
+                while len(data) < cap:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not (events := selector.select(remaining)):
+                        raise subprocess.TimeoutExpired(args, TIMEOUT)
+                    for key, _ in events:
+                        if key.fileobj is process.stderr:
+                            if process.stderr.read(1):
+                                return "stderr", None, None
+                            selector.unregister(process.stderr)
+                            continue
+                        chunk = process.stdout.read(cap - len(data))
+                        if not chunk:
+                            return "different", None, None
+                        data.extend(chunk)
+                return "match", time.perf_counter_ns() - start, data
+        finally:
+            process.kill()
+
+
+def measure(name, command, program, data, expected, cap=None):
     args = [*command, program]
     if name == "naive-c":
-        args.extend(["0", "10000000"])  # EOF and tape size, as in turbofuck.
-    start = time.perf_counter_ns()
-    result = subprocess.run(args, input=data, capture_output=True, timeout=120, check=True)
-    elapsed = time.perf_counter_ns() - start
-    if result.stderr:
-        raise RuntimeError(f"{name} on {program.name}: {result.stderr!r}")
-    output = result.stdout
-    if name == "bfrs":
-        # Maneren's CLI appends its own elapsed time to stdout unconditionally.
+        args.extend(["0", "10000000"])
+    try:
+        if cap:
+            if data:
+                raise ValueError("Prefix measurements require empty stdin")
+            status, elapsed, output = read_prefix(args, cap)
+            if status != "match":
+                return status, None
+        else:
+            timeout = TIMEOUT if name in NON_JIT else 120
+            start = time.perf_counter_ns()
+            result = subprocess.run(args, input=data, capture_output=True, timeout=timeout)
+            elapsed = time.perf_counter_ns() - start
+            if result.returncode:
+                crash = result.returncode < 0 or b"panicked" in result.stderr
+                return ("crash" if crash else "error"), None
+            if result.stderr:
+                return "stderr", None
+            output = result.stdout
+    except subprocess.TimeoutExpired:
+        return "timeout", None
+    if name == "bfrs" and not cap:
+        # Maneren's CLI always appends its own elapsed time.
         output, count = re.subn(rb"\nExecuted in [0-9.]+(?:s|ms|\xc2\xb5s|ns)\n\Z", b"", output)
         if count != 1:
-            raise RuntimeError(f"Missing bfrs timing line on {program.name}")
-    return elapsed, output
+            return "different", None
+    if hashlib.sha256(output).hexdigest() != expected:
+        return "different", None
+    return "match", elapsed
 
 
-def compare(program, commands, rounds, writer):
-    stdin = program.with_suffix(".in")
-    data = stdin.read_bytes() if stdin.exists() else b""
-    names = list(commands)
-    times = {name: [] for name in names}
-    outputs = {}
-    crashes = set()
+def compare(program, data, expected, commands, rounds, cap=None):
+    samples = {name: [] for name in commands}
+    failures = {}
+    order = list(commands)
     for turn in range(rounds + 1):
-        for name in names:
-            if name in crashes:
+        for name in order:
+            if name in failures:
                 continue
-            try:
-                elapsed, output = measure(name, commands[name], program, data)
-            except subprocess.CalledProcessError as error:
-                if name not in COMPETITORS or not crashed(error):
-                    raise
-                print(f"{program.name}: {name} crashed ({error.returncode})", file=sys.stderr)
-                crashes.add(name)
-                continue
-            if turn == 0:
-                outputs[name] = output
-            else:
-                if output != outputs[name]:
-                    raise RuntimeError(f"Unstable output from {name} on {program.name}")
-                times[name].append(elapsed)
-        names = names[1:] + names[:1]
-
-    reference = outputs[REFERENCE]
-    if program.name == "Long.b" and reference != b"\xca":
-        raise RuntimeError(f"Unexpected baseline output on Long.b: {reference[:32]!r}")
-    for name, output in outputs.items():
-        if name not in COMPETITORS and output != reference:
-            raise RuntimeError(f"{name} output changed on {program.name}")
-
-    eligible = True
-    for name, samples in times.items():
-        if name in crashes:
-            writer.writerow([program.stem, name, "crash"] + [""] * rounds)
-            continue
-        output = outputs[name]
-        status = "match" if output == reference else "different"
-        writer.writerow([program.stem, name, status, *samples])
-        if output == reference:
-            continue
-        # Long writes cell value 202 once. These CLIs encode it as U+00CA.
-        if program.name == "Long.b" and name in {"bropt", "brust", "mdl"} and output == b"\xc3\x8a":
-            print(f"Long.b: {name} wrote UTF-8 C3 8A for CA (accepted)", file=sys.stderr)
-        else:
-            print(
-                f"Excluding {program.name}: {name} {output[:32]!r} vs {reference[:32]!r}",
-                file=sys.stderr,
-            )
-            eligible = False
-    sys.stdout.flush()
-    if not eligible:
-        return None
-    return {
-        name: None if name in crashes else statistics.median(samples) / 1e9
-        for name, samples in times.items()
-    }
-
-
-def summarize(rows, commands, count):
-    contenders = [name for name in commands if name == "turbofuck" or name in COMPETITORS]
-    best = [min(row[name] for name in contenders if row[name] is not None) for row in rows]
+            status, elapsed = measure(name, commands[name], program, data, expected, cap)
+            if status != "match":
+                if name not in NON_JIT or name == "turbofuck":
+                    raise RuntimeError(f"{name} failed on {program.name} ({status})")
+                print(f"  {name} on {program.name} ({status})", file=sys.stderr)
+                failures[name] = status
+            elif turn:
+                samples[name].append(elapsed)
+        order = order[1:] + order[:1]
     for name in commands:
-        complete = [row for row in rows if row[name] is not None]
-        total = "incomplete"
-        if len(complete) == count:
-            total = f"{sum(row[name] for row in complete):.4f}s"
-        ranking = ""
-        if name in contenders:
-            wins = sum(row[name] == fastest for row, fastest in zip(rows, best))
-            ranking = f"  {wins}/{len(rows)} fastest"
-        if name == "turbofuck":
-            print(f"turbofuck  {total}{ranking}", file=sys.stderr)
-            continue
-        faster = sum(row["turbofuck"] < row[name] for row in complete)
-        slower = sum(row["turbofuck"] > row[name] for row in complete)
-        crashes = len(rows) - len(complete)
-        ties = len(complete) - faster - slower
-        print(
-            f"{name}  {total}{ranking}  turbofuck wins {faster + crashes}/{count} "
-            f"({faster} faster, {crashes} by crash), {slower} slower, {ties} tied, "
-            f"{count - len(rows)} excluded",
-            file=sys.stderr,
-        )
+        if name in failures:
+            yield [program.stem, name, failures[name], *([""] * rounds)]
+        else:
+            yield [program.stem, name, "match", *samples[name]]
+
+
+def commands_for(root, baselines=False):
+    commands = {name: [root / "bin" / name, *flags] for name, flags in NON_JIT.items()}
+    if baselines:
+        commands["naive-c"] = [root / "bin/naive-c"]
+        for path in sorted((root / "releases").glob("turbofuck-*")):
+            if not re.fullmatch(r"turbofuck-\d+\.\d+\.\d+", path.name):
+                continue
+            reported = subprocess.check_output([path, "--version"], text=True).strip()
+            if reported.split()[-1:] != [path.name.split("-")[1]]:
+                raise ValueError(f"{path} reported {reported!r}")
+            commands[path.name] = [path]
+    return commands
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="source and binary layout in README.md")
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("directory", type=Path, help="directory prepared by build.sh")
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--suite", choices=["standard", "heavy", "short"], default="standard")
+    parser.add_argument("--verify", nargs="?", const="", metavar="BINARY",
+                        help="check a turbofuck binary once per program without timing rivals")
+    parser.add_argument("--host", help="processor and operating system")
+    parser.add_argument("--baselines", action="store_true", help="also time naive-c and older releases")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     root = args.directory.resolve()
-    programs = sorted((root / "bropt/benches").glob("*.b"))
-    if len(programs) != 12:
-        parser.error("expected the 12 programs in the pinned bropt suite")
-    try:
-        commands = commands_for(root)
-    except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
-        parser.error(f"cannot verify the release binaries: {error}")
+    verify = args.verify is not None
+    if verify and args.baselines:
+        parser.error("--verify and --baselines cannot be combined")
+    if not verify and not args.host:
+        parser.error("supply --host with the processor and operating system")
+    if verify:
+        binary = Path(args.verify).resolve() if args.verify else root / "bin/turbofuck"
+        commands = {"turbofuck": [binary]}
+    else:
+        revision = (root / "revision").read_text().strip()
+        commands = commands_for(root, args.baselines)
     for command in commands.values():
         if not command[0].is_file():
             parser.error(f"missing benchmark binary: {command[0]}")
-    writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["program", "interpreter", "output", *(f"ns{i + 1}" for i in range(args.rounds))])
-    rows = []
-    for program in programs:
+    if not verify:
+        digest = suite_digest(args.suite)
+        date = datetime.date.today().isoformat()
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(["program", "interpreter", "output", "mode", "revision", "host", "date", "suite_sha256",
+                         *(f"ns{i + 1}" for i in range(args.rounds))])
+    for row in cases(args.suite):
+        program = root / args.suite / (row["program"] + ".b")
+        checked(program, row["program_sha256"])
+        data = checked(program.with_suffix(".in") if row["stdin"] else None, row["stdin_sha256"])
         print(f"Running {program.stem}", file=sys.stderr)
-        row = compare(program, commands, args.rounds, writer)
-        if row is not None:
-            rows.append(row)
-    summarize(rows, commands, len(programs))
+        rounds = 0 if verify else args.rounds
+        cap = int(row.get("cap") or 0)
+        for name, engine, status, *samples in compare(program, data, row["stdout_sha256"], commands, rounds, cap):
+            if verify:
+                continue
+            writer.writerow([name, engine, status, "non-JIT", revision, args.host, date, digest, *samples])
+            if status == "match":
+                print(f"  {engine} {statistics.median(samples)/1e6:.2f} ms", file=sys.stderr)
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
