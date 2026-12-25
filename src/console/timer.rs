@@ -36,8 +36,16 @@ struct Block {
     /// Where the bytes that still have to be written start and end.
     start: usize,
     end: usize,
-    /// Whether the timer is running.
-    timed: bool,
+    timer: Timer,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Timer {
+    /// Nothing has needed it yet.
+    New,
+    Running,
+    /// Nothing came for a while, or it can't run.
+    Stopped,
 }
 
 /// The timer can interrupt the program at any point, also while it changes the
@@ -57,7 +65,7 @@ static SHARED: Shared = Shared {
         bytes: [0; SIZE],
         start: 0,
         end: 0,
-        timed: false,
+        timer: Timer::New,
     }),
 };
 
@@ -97,48 +105,33 @@ fn start() -> bool {
 /// calls this in the middle of anything the program does, so it can't use much
 /// of the standard library.
 extern "C" fn late(_: c_int) {
-    let timed = SHARED.try_with(|block| {
+    let stopped = SHARED.try_with(|block| {
         let waiting = &block.bytes[block.start..block.end];
-        block.timed = !waiting.is_empty();
-        if block.timed {
-            // SAFETY: these bytes are there.
-            let count = unsafe { write(1, waiting.as_ptr().cast(), waiting.len()) };
-            match usize::try_from(count) {
-                Ok(count) => block.start += count,
-                // The program's next write meets the same error and can deal
-                // with it.
-                Err(_) => block.timed = false,
-            }
+        // SAFETY: these bytes are there.
+        let count = unsafe { write(1, waiting.as_ptr().cast(), waiting.len()) };
+        // After an error everything stays. The program's next write meets the
+        // same error and can deal with it.
+        block.start += usize::try_from(count).unwrap_or(0);
+        if count <= 0 {
+            block.timer = Timer::Stopped;
         }
-        block.timed
+        count <= 0
     });
-    if timed != Some(false) {
+    if stopped != Some(true) {
         start();
     }
 }
 
-/// Writes the first lines one by one. Later ones go out in blocks if they come
-/// quickly one after the other.
+/// Collects lines that come quickly one after the other. A line goes straight
+/// out if none came for a while, except for the first one: many programs end
+/// right after it.
 pub(super) struct Blocks {
     output: Standard,
-    /// How many more lines go out one by one.
-    direct: u32,
 }
 
 impl Blocks {
-    /// Starting the timer for the first time takes as long as writing about
-    /// this many lines, and many programs don't print more.
-    ///
-    /// The first one also makes sure that `write` has been called before the
-    /// timer does it. A Mac with Apple silicon looks functions up when they're
-    /// first called, as `start.rs` says, and that isn't allowed at any point.
-    const DIRECT: u32 = 2;
-
     pub fn new(output: Standard) -> Self {
-        Self {
-            output,
-            direct: Self::DIRECT,
-        }
+        Self { output }
     }
 
     fn write_out(&mut self, block: &mut Block) -> io::Result<()> {
@@ -150,16 +143,21 @@ impl Blocks {
 
 impl Write for Blocks {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.direct > 0 {
-            self.direct -= 1;
-            return self.output.write(bytes);
-        }
         SHARED.with(|block| {
-            // Nothing has come for a while, so there's no reason to wait for more.
-            if !block.timed {
-                self.write_out(block)?;
-                block.timed = start();
-                return self.output.write(bytes);
+            if block.timer != Timer::Running {
+                let first = block.timer == Timer::New;
+                if first && cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                    // This Mac looks a function up when it's first called, as
+                    // `start.rs` says, and `late` isn't allowed to do that.
+                    // SAFETY: it's 0 bytes, and there's no file -1.
+                    unsafe { write(-1, bytes.as_ptr().cast(), 0) };
+                }
+                let runs = start();
+                block.timer = if runs { Timer::Running } else { Timer::Stopped };
+                if !(first && runs) {
+                    self.write_out(block)?;
+                    return self.output.write(bytes);
+                }
             }
             if bytes.len() > SIZE - block.end {
                 self.write_out(block)?;
