@@ -8,6 +8,11 @@ We tested [`060f7c9`](https://github.com/dsretenovic/brainfuck/commit/060f7c9cb5
 
 ## Seven Rust interpreters
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="chart-dark.svg">
+  <img alt="Bar chart of the time per benchmark for bfi, bropt, brust and bfrs. bfi has the shortest bar on all 12 programs." src="chart-light.svg">
+</picture>
+
 Each row shows median wall time in milliseconds. **Bold** marks the fastest interpreter. Totals use the unrounded medians. For each program, even bfi’s slowest timed run finished ahead of every other interpreter’s fastest completed run.
 
 | Program | bfi | bropt | brust | bfrs | rbf | bfit | mdl |
@@ -126,3 +131,5 @@ build_interpreter exploratory/mdl MDLC01/brainfuck-interpreter 3ee2f5f3540362b47
 python3 "$bench/source/tests/benchmarks/run.py" "$bench" > "$bench/results.csv"
 echo "$bench/results.csv"
 ```
+
+After replacing `results.csv` here, run `python3 tests/benchmarks/chart.py` to redraw the chart.
