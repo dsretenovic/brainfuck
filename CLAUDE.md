@@ -1,7 +1,7 @@
 # turbofuck
 
 A Brainfuck interpreter in Rust. The repo, the crate and the command are all
-named `turbofuck`. Up to 1.2.0 they were `brainfuck`, `brainfuck-bfi` and `bfi`.
+named `turbofuck`.
 
 ## Commands
 

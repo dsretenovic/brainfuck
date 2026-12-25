@@ -19,7 +19,7 @@ class RosterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "releases").mkdir()
-            for name in ["turbofuck-2.10.0", "turbofuck-2.1.0", "bfi-1.2.0", "turbofuck-experimental"]:
+            for name in ["turbofuck-2.10.0", "turbofuck-2.1.0", "turbofuck-1.2.0", "turbofuck-experimental"]:
                 (root / "releases" / name).touch()
 
             def version(args, text):
@@ -30,7 +30,7 @@ class RosterTests(unittest.TestCase):
             with patch.object(subprocess, "check_output", version):
                 commands = run.commands_for(root)
             self.assertEqual(list(commands), [
-                "turbofuck", "bfi-1.0.0", "bfi-1.0.1", "bfi-1.1.0", "bfi-1.2.0",
+                "turbofuck", "turbofuck-1.0.0", "turbofuck-1.0.1", "turbofuck-1.1.0", "turbofuck-1.2.0",
                 "turbofuck-2.1.0", "turbofuck-2.10.0",
                 "naive-c", "bropt", "brust", "bfrs", "rbf", "bfit", "mdl",
             ])
@@ -38,8 +38,8 @@ class RosterTests(unittest.TestCase):
             self.assertEqual(commands["rbf"], [root / "slerpyyy/target/release/rbf"])
 
     def test_rejects_mislabeled_baseline(self):
-        with patch.object(subprocess, "check_output", return_value="bfi 1.0.1\n"):
-            with self.assertRaisesRegex(RuntimeError, "bfi-1.0.0 reported"):
+        with patch.object(subprocess, "check_output", return_value="turbofuck 1.0.1\n"):
+            with self.assertRaisesRegex(RuntimeError, "turbofuck-1.0.0 reported"):
                 run.commands_for(Path("."))
 
     def test_naive_c_arguments_follow_the_program(self):
@@ -52,7 +52,7 @@ class RosterTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
-    names = ("turbofuck", run.REFERENCE, "bfi-1.1.0", "naive-c", *run.COMPETITORS)
+    names = ("turbofuck", run.REFERENCE, "turbofuck-1.1.0", "naive-c", *run.COMPETITORS)
 
     def compare(self, program="Long.b", **overrides):
         outputs = dict.fromkeys(self.names, b"\xca")
@@ -89,7 +89,7 @@ class OutputTests(unittest.TestCase):
         self.assertIsNone(self.compare(bropt=b"\xc3\x8a", brust=b"\xc3\x8a\n")[0])
 
     def test_candidate_and_baselines_must_preserve_the_expected_byte(self):
-        for name in ("turbofuck", "bfi-1.1.0", "naive-c"):
+        for name in ("turbofuck", "turbofuck-1.1.0", "naive-c"):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "output changed"):
                 self.compare(**{name: b"\xc3\x8a"})
         with self.assertRaisesRegex(RuntimeError, "Unexpected baseline"):
