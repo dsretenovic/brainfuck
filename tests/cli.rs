@@ -246,16 +246,21 @@ fn every_byte_passes_through_pipes_unchanged() {
 
 #[test]
 fn a_reader_that_has_seen_enough_ends_the_program_quietly() {
-    // One program prints as much as it can, the other computes for a while
-    // before each line.
+    // One program prints as much as it can, the other computes before each line:
+    // for a while with larger cells, and else only for a moment.
     let slow = folder("a_reader_that_has_seen_enough").join("slow.bf");
     let (feed, letter) = ("+".repeat(10), "+".repeat(121));
-    // It changes a cell on its way and changes it back, 65,535 times.
+    // It changes a cell on its way and changes it back, 255 or 65,535 times.
     let work = "-[>[>]<+[<]>[>]<-[<]>-]";
     let line = format!("[.<.<<<<<{work}>>>>>>]");
     fs::write(&slow, format!(">>+>+>+>>{feed}>{letter}{line}")).unwrap();
-    for program in ["tests/fixtures/endless.bf", slow.to_str().unwrap()] {
-        let mut child = command(&["--cell-bits", "16", program])
+    let slow = slow.to_str().unwrap();
+    for (program, bits) in [
+        ("tests/fixtures/endless.bf", "8"),
+        (slow, "8"),
+        (slow, "16"),
+    ] {
+        let mut child = command(&["--cell-bits", bits, program])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -272,7 +277,7 @@ fn a_reader_that_has_seen_enough_ends_the_program_quietly() {
             output.status.success() && output.stderr.is_empty(),
             "{output:?}"
         );
-        assert!(left.elapsed() < Duration::from_secs(20), "{program}");
+        assert!(left.elapsed() < Duration::from_secs(20), "{program} {bits}");
     }
 }
 
