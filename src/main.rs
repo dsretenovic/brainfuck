@@ -15,6 +15,8 @@ use turbofuck::update;
 /// How many unmatched brackets are worth listing one by one.
 const LISTED_BRACKETS: usize = 10;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod memory;
 #[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
 mod start;
 

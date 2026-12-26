@@ -6,19 +6,17 @@
 //! here, which looks the real one up the first time it's called. That takes
 //! only half as long.
 //!
-//! Memory comes from a block that's part of turbofuck. Most programs need no
-//! more than that, so the system's functions for it aren't looked up either.
+//! Memory comes from [`Memory`], which most of the time needs none of them.
 //!
 //! The standard library's own preparations are skipped too. Running a program
 //! needs only one of them: writing to a closed pipe has to be an error instead
 //! of the end of the process.
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::arch::global_asm;
-use std::cell::UnsafeCell;
 use std::ffi::{OsString, c_char, c_int};
 use std::os::unix::ffi::OsStringExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::memory::Memory;
 
 unsafe extern "C" {
     safe fn signal(signal: c_int, handler: usize) -> usize;
@@ -49,86 +47,8 @@ extern "C" fn main(count: c_int, arguments: *const *const c_char) -> c_int {
     crate::start(arguments.collect()).into()
 }
 
-/// Hands out one block of memory from start to end. Nothing is used twice, and
-/// what doesn't fit any more comes from the system.
-#[repr(C)]
-struct Memory {
-    used: AtomicUsize,
-    block: UnsafeCell<[u8; Memory::SIZE]>,
-}
-
 #[global_allocator]
-static MEMORY: Memory = Memory {
-    used: AtomicUsize::new(0),
-    block: UnsafeCell::new([0; Memory::SIZE]),
-};
-
-// SAFETY: `used` only grows, so no two threads get the same part of the block.
-unsafe impl Sync for Memory {}
-
-impl Memory {
-    /// The default tape fits, and so does everything else most programs need.
-    /// With twice as much, turbofuck starts later.
-    const SIZE: usize = 12 << 20;
-
-    /// A part of the block that nobody has used, so it's still full of zeros.
-    fn take(&self, layout: Layout) -> Option<*mut u8> {
-        // Aligning it can move its start by almost as much as its alignment.
-        let size = layout.size() + layout.align() - 1;
-        let fits = |used| size <= Self::SIZE.saturating_sub(used);
-        if !fits(self.used.load(Ordering::Relaxed)) {
-            return None;
-        }
-        // Another thread may have been faster.
-        let used = self.used.fetch_add(size, Ordering::Relaxed);
-        // SAFETY: the part ends inside of the block.
-        fits(used).then(|| unsafe {
-            let part = self.block.get().cast::<u8>().add(used);
-            part.add(part.align_offset(layout.align()))
-        })
-    }
-
-    fn holds(&self, part: *mut u8) -> bool {
-        let start = self.block.get().addr();
-        (start..start + Self::SIZE).contains(&part.addr())
-    }
-}
-
-// SAFETY: a part of the block is as large and as aligned as it has to be, and
-// nobody else gets it. The system answers for the rest.
-unsafe impl GlobalAlloc for Memory {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.take(layout)
-            .unwrap_or_else(|| unsafe { System.alloc(layout) })
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        self.take(layout)
-            .unwrap_or_else(|| unsafe { System.alloc_zeroed(layout) })
-    }
-
-    unsafe fn dealloc(&self, part: *mut u8, layout: Layout) {
-        if !self.holds(part) {
-            unsafe { System.dealloc(part, layout) }
-        }
-    }
-
-    unsafe fn realloc(&self, part: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        unsafe {
-            if !self.holds(part) {
-                return System.realloc(part, layout, size);
-            }
-            if size <= layout.size() {
-                return part;
-            }
-            let larger = self.alloc(Layout::from_size_align_unchecked(size, layout.align()));
-            if !larger.is_null() {
-                larger.copy_from_nonoverlapping(part, layout.size());
-            }
-            larger
-        }
-    }
-}
+static MEMORY: Memory = Memory::new();
 
 /// Defines stand-ins for system functions.
 ///
