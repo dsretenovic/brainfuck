@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use super::{Action, LOCAL_CELLS, Program, Step};
+use super::{Action, Division, LOCAL_CELLS, Program, Step};
 
 /// The most items a nest can hold.
 pub(crate) const ITEMS: usize = 14;
@@ -72,6 +72,8 @@ pub(crate) enum Kind {
     Output,
     /// Read `to`.
     Input,
+    /// All of a loop that divides. Only the JIT has a use for this.
+    Divide,
 }
 
 /// How many bits of a shape each kind takes.
@@ -170,6 +172,8 @@ pub(crate) struct Nest {
     pub leaves: bool,
     /// Whether it's too much for one routine: [`Long`] says what it does.
     pub long: bool,
+    /// What it divides, if it does that.
+    pub division: Option<Division>,
 }
 
 /// What a loop does, whatever its length, also with input and output.
@@ -528,11 +532,16 @@ impl Builder {
                     at = 0;
                     i = close;
                 }
-                Action::Open { .. } | Action::Hunt { .. } | Action::Nest(_) => {
+                Action::Open { .. }
+                | Action::Divide { .. }
+                | Action::Hunt { .. }
+                | Action::Nest(_) => {
                     let inner = by_start.get(i).map(|index| (index, &nests[index]));
                     let close = match action {
                         Action::Nest(index) => nests[index as usize].end,
-                        Action::Open { end, .. } | Action::Hunt { end, .. } => end as usize,
+                        Action::Open { end, .. }
+                        | Action::Divide { end, .. }
+                        | Action::Hunt { end, .. } => end as usize,
                         _ => return None,
                     };
                     match inner {
@@ -928,7 +937,10 @@ pub(super) fn find(
 ) {
     let mut b = Builder::default();
     for start in steps.rev() {
-        if let Action::Open { end, .. } | Action::Hunt { end, .. } = program.steps[start].action {
+        let action = program.steps[start].action;
+        if let Action::Open { end, .. } | Action::Divide { end, .. } | Action::Hunt { end, .. } =
+            action
+        {
             let end = end as usize;
             let mut nest = match Nest::of(&mut b, program, start, end, nests, by_start) {
                 Some(nest) => {
@@ -939,6 +951,11 @@ pub(super) fn find(
                 None => continue,
             };
             nest.id = nests.len();
+            if let Action::Divide { division, .. } = action
+                && !nest.long
+            {
+                nest.division = Some(division);
+            }
             nests.push(nest);
         }
     }
@@ -994,6 +1011,7 @@ impl Nest {
             repeats: true,
             leaves: true,
             long: true,
+            division: None,
         }
     }
 
@@ -1081,6 +1099,7 @@ impl Nest {
                 _ => false,
             }),
             long: false,
+            division: None,
         })
     }
 

@@ -58,6 +58,9 @@ pub enum Action {
     /// `[`: when the cell is 0, continue after the `]` at this index. A round may
     /// end to the left or to the right of the cell where it began.
     Open { end: u32, left: bool, right: bool },
+    /// `[` of a loop that divides. If that's not possible at once, its steps come
+    /// next.
+    Divide { end: u32, division: Division },
     /// Add, then move and test the closing bracket in one step.
     AddClose { start: u32, amount: u32, shift: i16 },
     /// `[` of a loop that one routine can run.
@@ -74,6 +77,57 @@ pub enum Action {
     Repeat { start: u32, nest: u32 },
     /// The `[` of a loop the machine can do at once, as this [`Transfer`] says.
     Transfer(u32),
+}
+
+/// What a loop like `[->-[>+>>]>[+[-<+>]>+>>]<<<<<]` does: it divides its cell
+/// by the next one. The remainder and the quotient are in the two cells after
+/// that, and then come two that have to be 0.
+///
+/// Each round takes 1 from the first two cells and adds 1 to the remainder. When
+/// nothing is left of the divisor, it gets back what the remainder has, and the
+/// quotient goes up by 1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Division {
+    /// Whether the loop also adds its cell to the next one, and all others come
+    /// after that.
+    pub copies: bool,
+    /// What the remainder begins with then.
+    pub rest: u8,
+    /// The fewest rounds from there until nothing is left of the divisor again.
+    /// The loop does something else if it takes fewer.
+    pub least: u8,
+}
+
+impl Division {
+    /// The usual ways to write such a loop.
+    const LOOPS: [(&[u8], Self); 4] = [
+        (b"[->-[>+>>]>[+[-<+>]>+>>]<<<<<]", Self::new(false, 0, 2)),
+        (b"[->-[>+>>]>[[-<+>]+>+>>]<<<<<]", Self::new(false, 1, 1)),
+        (b"[->>+<-[>>>]>[[<+>-]>+>>]<<<<<]", Self::new(false, 0, 1)),
+        (b"[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]", Self::new(true, 0, 2)),
+    ];
+
+    const fn new(copies: bool, rest: u8, least: u8) -> Self {
+        Self {
+            copies,
+            rest,
+            least,
+        }
+    }
+
+    /// Finds out whether the loop that this source begins with is one of them.
+    fn of(source: &[u8]) -> Option<Self> {
+        let commands = source.iter().filter(|byte| b"+-<>[].,".contains(byte));
+        Self::LOOPS.iter().find_map(|&(text, division)| {
+            let same = commands.clone().take(text.len()).eq(text);
+            same.then_some(division)
+        })
+    }
+
+    /// The distance to the last cell that the loop gets to.
+    pub fn reach(self) -> usize {
+        5 + usize::from(self.copies)
+    }
 }
 
 /// A loop that counts its cell to 0 and adds to or overwrites its neighbors.
@@ -254,8 +308,9 @@ pub struct Patience {
     /// it's compiled.
     pub worth: u32,
     /// How many steps all loops have to run together before the first one is
-    /// compiled, unless that's most likely to make it a lot faster. The compiler
-    /// has to be loaded for it, which takes longer than to compile a small loop.
+    /// compiled. The compiler has to be loaded for it, which takes longer than to
+    /// compile a small loop. If a loop is most likely to become faster, it takes a
+    /// third of that, and if it's a lot faster, nothing.
     pub first: u32,
     /// How often a loop has to have gone around to be compiled instead of one in
     /// it. Its code only runs from its next round on.
@@ -411,6 +466,7 @@ impl<'a> Program<'a> {
     pub(crate) fn last(&self, step: usize) -> usize {
         match self.steps[step].action {
             Action::Open { end, .. }
+            | Action::Divide { end, .. }
             | Action::Scan { end, .. }
             | Action::ReturnScan { turn: end, .. }
             | Action::Hunt { end, .. }
@@ -454,7 +510,7 @@ impl<'a> Program<'a> {
         for (end, step) in self.steps.iter().enumerate() {
             match step.action {
                 Action::Output | Action::Input => io += 1,
-                Action::Open { .. } => around.push((end, io)),
+                Action::Open { .. } | Action::Divide { .. } => around.push((end, io)),
                 Action::Close(start) => {
                     let start = start as usize;
                     let this = around.pop_if(|&mut (first, _)| first == start);
@@ -656,7 +712,9 @@ impl<'a> Program<'a> {
                     | Action::Split { end, .. }
                     | Action::Scan { end, .. }
                     | Action::ReturnScan { turn: end, .. } => end as usize,
-                    Action::Open { end: close, .. } | Action::Hunt { end: close, .. } => {
+                    Action::Open { end: close, .. }
+                    | Action::Divide { end: close, .. }
+                    | Action::Hunt { end: close, .. } => {
                         let Some(index) = starts.get(end) else {
                             looped = looped.max(close as usize);
                             break;
@@ -747,6 +805,22 @@ mod tests {
             .iter()
             .map(|unmatched| (unmatched.bracket, unmatched.offset))
             .collect()
+    }
+
+    #[test]
+    fn a_loop_only_divides_if_all_of_its_commands_say_so() {
+        let divides = |source: &str| {
+            let program = Program::parse(source.as_bytes()).unwrap();
+            let action = program.steps[0].action;
+            matches!(action, Action::Divide { .. })
+        };
+        for (text, _) in Division::LOOPS {
+            assert!(divides(std::str::from_utf8(text).unwrap()));
+        }
+        assert!(divides("[- >- [>+>>] or >[+[-<+>] >+>>] and back <<<<<]"));
+        assert!(!divides("[->-[>+>>]>[+[-<+>]>+>>]<<<<<.]"));
+        assert!(!divides("[->-[>+>>]>[+[-<+>]>+>>]<<<<<<]"));
+        assert!(!divides("[->-[>+>>]>[+[-<+>]>+>>>]<<<<<]"));
     }
 
     #[test]

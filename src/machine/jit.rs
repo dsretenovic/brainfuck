@@ -16,13 +16,13 @@ use std::ops::Range;
 
 use arch::{Assembler, Round};
 use compiler::{Compiler, Exit, Functions};
-use draft::Loop;
+use draft::{Inside, Loop};
 use memory::Memory;
 
 use super::nest::{LEFT, Routines, Seen, Shared};
 use super::{Cell, Chosen, Io, Place, Ran, Room, Stop, Tape, WARMUP};
-use crate::program::Program;
 use crate::program::nest::Nest;
+use crate::program::{Division, Program};
 pub use compiler::Way;
 
 /// Whether loops can be compiled for this computer.
@@ -49,8 +49,8 @@ pub struct Jit {
 type Code<C> =
     unsafe extern "C" fn(*mut C, *mut C, *mut C, *mut Shared<C>, &'static Room) -> *mut C;
 
-/// The code of a [`Draft`] also gets the loops' counters and the address to go on
-/// from.
+/// The code of a [`Draft`] also gets the loops' counters, the address to go on
+/// from, and the counter of the loop that begins there.
 type DraftCode<C> = unsafe extern "C" fn(
     *mut C,
     *mut C,
@@ -59,6 +59,7 @@ type DraftCode<C> = unsafe extern "C" fn(
     &'static Room,
     *mut i32,
     usize,
+    *mut i32,
 ) -> End<C>;
 
 /// Where a draft ended.
@@ -83,6 +84,7 @@ fn functions<C: Cell>() -> Functions {
         far: far::<C> as *const () as usize,
         leave: leave::<C> as *const () as usize,
         run: run::<C> as *const () as usize,
+        divide: divide::<C> as *const () as usize,
         print: print::<C> as *const () as usize,
         read: read::<C> as *const () as usize,
         round: round::<C> as *const () as usize,
@@ -170,7 +172,7 @@ impl Draft {
             places: draft.places,
             round: draft.round,
             counts: Vec::with_capacity(draft.loops.len()),
-            counters: Vec::with_capacity(draft.loops.len()),
+            counters: Vec::with_capacity(draft.loops.len() + 1),
             loops: draft.loops,
         };
         // How many steps a round takes if each loop goes around a few times.
@@ -192,12 +194,19 @@ impl Draft {
             });
             new.counters.push(set);
         }
+        // Nothing counts with this one.
+        new.counters.push(0);
         Some(new)
     }
 
     /// Whether the code is for this step.
     pub fn has(&self, step: usize) -> bool {
         self.steps.contains(&step)
+    }
+
+    /// The loop that starts at this step.
+    fn at(&self, start: usize) -> Option<usize> {
+        self.loops.binary_search_by_key(&start, |l| l.start).ok()
     }
 
     /// How many steps a loop has to run before it's worth more than a draft.
@@ -250,7 +259,7 @@ impl Draft {
         program: &Program,
         jit: &Jit,
     ) -> Option<Chosen> {
-        let first = self.loops.binary_search_by_key(&start, |l| l.start).ok()?;
+        let first = self.at(start)?;
         if self.counts[first].linked.is_some() {
             // It has been, but nothing else can run it.
             self.set_counter(first, u64::MAX);
@@ -266,10 +275,11 @@ impl Draft {
         if steps < worth {
             return None;
         }
-        if !jit.begun && !self.is_plain(first) {
-            let (all, wanted) = (self.steps(0..self.loops.len()), program.patience.first);
-            if all < wanted.into() {
-                self.set_counter(first, more(all, wanted.into()).saturating_add(1));
+        if !jit.begun {
+            let wanted = self.first(first, program);
+            let all = self.steps(0..self.loops.len());
+            if all < wanted {
+                self.set_counter(first, more(all, wanted).saturating_add(1));
                 return None;
             }
         }
@@ -287,18 +297,28 @@ impl Draft {
             }
         }
         let mut chosen = first;
-        while let Some(outer) = self.loops[chosen].outer
+        let mut next = self.loops[first].outer;
+        let mut counted = inside.clone();
+        while let Some(outer) = next
             && self.counts[outer].linked.is_none()
         {
-            let around = outer..self.loops[outer].next;
-            steps += self.steps(around.start..inside.start) + self.steps(inside.end..around.end);
+            let Loop {
+                next: end, once, ..
+            } = self.loops[outer];
+            next = self.loops[outer].outer;
+            steps += self.steps(outer..counted.start) + self.steps(counted.end..end);
+            counted = outer..end;
+            if once {
+                // Its code can't be left for a routine.
+                continue;
+            }
             if steps < self.worth(outer, program)
                 || self.rounds(outer) < program.patience.rounds.into()
                 || self.may_repeat(outer, steps)
             {
                 break;
             }
-            (chosen, inside) = (outer, around);
+            (chosen, inside) = (outer, counted.clone());
         }
         self.counts[chosen].linked = Some(self.runs(chosen));
         let Loop { start, end, .. } = self.loops[chosen];
@@ -310,14 +330,25 @@ impl Draft {
         })
     }
 
-    /// Whether compiling a loop most often makes it a lot faster: one without
-    /// loops in it, or one that always ends where it began. What's left of that
-    /// can often be calculated at once.
+    /// Whether compiling a loop most often makes it faster: one without loops in
+    /// it, or one that always ends where it began. What's left of that can often
+    /// be calculated at once.
     fn is_plain(&self, index: usize) -> bool {
         let Loop {
-            next, io, moves, ..
+            inside, io, moves, ..
         } = self.loops[index];
-        !io && (next == index + 1 || !moves)
+        !io && (inside != Inside::Loops || !moves)
+    }
+
+    /// How many steps all loops have to run together before this one can be the
+    /// first to be compiled.
+    fn first(&self, index: usize, program: &Program) -> u64 {
+        let first = u64::from(program.patience.first);
+        match self.loops[index].inside {
+            _ if !self.is_plain(index) => first,
+            Inside::Steps => first / 3,
+            Inside::Searches | Inside::Loops => 0,
+        }
     }
 
     /// Whether a loop that ran this many steps may do the same again and again.
@@ -416,6 +447,9 @@ impl Draft {
             let entry = self.code + size_of::<u32>() * entry.at as usize;
             let room = shared.io.room;
             let counters = self.counters.as_mut_ptr();
+            let index = self
+                .at(place.step.wrapping_sub(1))
+                .unwrap_or(self.loops.len());
             code(
                 cells.add(place.pointer),
                 first,
@@ -424,6 +458,7 @@ impl Draft {
                 room,
                 counters,
                 entry,
+                counters.add(index),
             )
         };
         if let Some(stop) = shared.io.stop.take() {
@@ -553,6 +588,20 @@ unsafe extern "C" fn run<C: Cell>(shared: *mut Shared<C>, pointer: *mut C, nest:
             cells.add(at)
         }
     }
+}
+
+/// Runs a loop that divides all at once. Every cell that it gets to is on the
+/// tape, and the first one isn't 0. Returns 0 if that's not possible.
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
+unsafe extern "C" fn divide<C: Cell>(cell: *mut C, copies: u32, rest: u32, least: u32) -> u64 {
+    let division = Division {
+        copies: copies != 0,
+        rest: rest as u8,
+        least: least as u8,
+    };
+    // SAFETY: the draft has checked that.
+    let cells = unsafe { std::slice::from_raw_parts_mut(cell, division.reach() + 1) };
+    super::divide(cells, division).into()
 }
 
 /// Runs what's left of a loop whose cell isn't 0. Returns 1 if the draft has to

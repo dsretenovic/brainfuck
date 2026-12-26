@@ -250,6 +250,22 @@ fn large_programs_do_the_same_as_their_commands() {
     }
 }
 
+/// The usual ways to divide, and a few loops that are almost the same.
+const DIVISIONS: [&[u8]; 12] = [
+    b"[->-[>+>>]>[+[-<+>]>+>>]<<<<<]",
+    b"[->-[>+>>]>[[-<+>]+>+>>]<<<<<]",
+    b"[->>+<-[>>>]>[[<+>-]>+>>]<<<<<]",
+    b"[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]",
+    b"[->-[>+>>]>[+[-<+>]>+>>]<<<<<]",
+    b"[->-[>+>>]>[[-<+>]+>+>>]<<<<<]",
+    b"[->>+<-[>>>]>[[<+>-]>+>>]<<<<<]",
+    b"[->+>-[>+>>]>[+[-<+>]>+>>]<<<<<<]",
+    b"[- > -[>+>>] > [+[-<+>] >+>>] <<<<<]",
+    b"[->-[>+>>]>[+[-<+>]>++>>]<<<<<]",
+    b"[->-[>>>]>[+[-<+>]>+>>]<<<<<]",
+    b"[->+>-[>+>>]>[[-<+>]>+>>]<<<<<<]",
+];
+
 /// A small random number generator (xorshift64*), so runs can be repeated.
 struct Random(u64);
 
@@ -458,6 +474,93 @@ impl Random {
             ]));
             self.shift(-by, source);
         }
+    }
+
+    /// A loop that divides, or one that looks a lot like it. Most of the time its
+    /// cells hold what it needs.
+    fn division(&mut self, source: &mut Vec<u8>) {
+        let numbers: [&[u8]; 8] = [b"+", b"++", b"+++", b"++++++", b"+++++++", b"-", b"--", b""];
+        // The number, the divisor, the remainder, the quotient, and zeros. Some may
+        // be beyond the end of the tape.
+        let cells = self.pick(&[7, 7, 7, 7, 2, 3, 4, 5]);
+        for cell in 0..cells {
+            if self.below(12) > 0 {
+                source.extend_from_slice(b"[-]");
+                let choices = [8, 6, 3, 8, 1, 1, 1][cell];
+                if choices > 1 {
+                    source.extend_from_slice(numbers[self.below(choices)]);
+                }
+            }
+            source.push(b'>');
+        }
+        source.extend(b"<".repeat(cells));
+        if self.below(4) == 0 {
+            // A large number.
+            source.extend_from_slice(b"<[-]++++++[->+++++++<]>");
+        }
+        if self.below(4) == 0 {
+            // More cells than there are registers.
+            let count = 10 + self.below(20);
+            source.extend(b"<+".repeat(count));
+            source.extend(b">".repeat(count));
+        }
+        let division = self.pick(&DIVISIONS);
+        if self.below(2) == 0 {
+            source.extend_from_slice(b"<[-]++[->");
+            source.extend_from_slice(division);
+            source.extend_from_slice(b"<]>");
+        } else {
+            source.extend_from_slice(division);
+            self.changes(1, source);
+        }
+    }
+
+    /// Changes to some cells, by their distance from the pointer and from each
+    /// other. Some are in conditions or loops. Leaves the pointer where it was.
+    fn distant(&mut self, cells: &[isize], depth: usize, source: &mut Vec<u8>) {
+        let mut at = 0;
+        for _ in 0..2 + self.below(5) {
+            let to = self.pick(cells);
+            self.shift(to - at, source);
+            at = to;
+            match self.below(if depth > 0 { 9 } else { 6 }) {
+                0 => source.extend_from_slice(b"[-]"),
+                1 => {
+                    source.extend_from_slice(b"[-]");
+                    self.repeat(b"+-", source);
+                }
+                2 => self.repeat(b"+-", source),
+                3 => source.push(self.pick(b"..,")),
+                4 | 5 => {
+                    source.extend_from_slice(b"[-");
+                    for _ in 0..1 + self.below(2) {
+                        // To itself is no use.
+                        let by = match self.pick(cells) {
+                            0 => 1,
+                            by => by,
+                        };
+                        self.shift(by, source);
+                        if self.below(4) == 0 {
+                            source.extend_from_slice(b"[-]");
+                        }
+                        self.repeat(b"+", source);
+                        self.shift(-by, source);
+                    }
+                    source.push(b']');
+                }
+                6 => {
+                    source.extend_from_slice(b"[-");
+                    self.distant(cells, depth - 1, source);
+                    source.push(b']');
+                }
+                _ => {
+                    source.push(b'[');
+                    self.distant(cells, depth - 1, source);
+                    source.extend_from_slice(b"[-]]");
+                }
+            }
+        }
+        self.shift(-at, source);
     }
 
     /// Searches back and forth along a row of cells, with changes in between,
@@ -701,7 +804,10 @@ fn compare_pieces(seed: u64, piece: impl Fn(&mut Random, &mut Vec<u8>)) {
         // Fill the tape, then start somewhere on it. How many cells hold 0
         // decides whether searches are short or long.
         let mut source = b",>".repeat(size - 1);
-        source.extend(b"<".repeat(1 + random.below(size - 1)));
+        // Machine code leaves the last cells of a tape to the engine, so those
+        // deserve a closer look.
+        let far = random.pick(&[size - 1, size - 1, size.div_ceil(8)]);
+        source.extend(b"<".repeat(1 + random.below(far)));
         // A loop on its own is watched for a while before it runs in one go,
         // but not one inside another. This one goes around while there's input.
         let inside = random.below(4) > 0;
@@ -764,6 +870,149 @@ fn values_are_handed_on_to_the_same_cells_as_by_the_commands() {
         random.changes(1, source);
         random.hunt(source);
     });
+}
+
+#[test]
+fn cells_that_share_a_register_keep_their_own_values() {
+    compare_pieces(0x7368_6172_6564_2121, |random, source| {
+        // Simple machine code has only one register for cells that are 8 apart.
+        random.distant(&[0, 0, 8, 8, -8, 16, 1, 9], 2, source);
+    });
+}
+
+#[test]
+fn loops_near_the_end_of_a_tape_stop_at_the_same_command() {
+    compare_pieces(0x6e65_6172_656e_6421, |random, source| {
+        // How many cells machine code leaves to the engine on a tape of 40, 150
+        // and 400.
+        let last = random.pick(&[2, 9, 9, 25]);
+        let cells = [0, 0, 1, -1, last, last - 1, -last, last / 2];
+        random.distant(&cells, 2, source);
+    });
+}
+
+/// Machine code can rely on a check before a loop in all of its rounds. That has
+/// to be true for a round that begins somewhere in the middle, too.
+#[test]
+fn loops_entered_in_the_middle_still_stop_at_the_end_of_the_tape() {
+    // The last 9 cells of this one are up to the engine.
+    let settings = Settings {
+        tape: NonZeroUsize::new(150).unwrap(),
+        ..Settings::default()
+    };
+    for start in 134..148 {
+        for far in 1..12 {
+            let source = [
+                &b">".repeat(start)[..],
+                b"<<<+>>>++++>+[-><<",
+                // Four rounds, and only the third one goes far to the right.
+                b"[-<[->",
+                &b">".repeat(far),
+                b"+<",
+                &b"<".repeat(far),
+                b"]<[->+<]<[->+<]>>>",
+                // Each of them ends with another loop, six cells further back. The
+                // engine can try the machine code there.
+                b"<<<<<<[-]-[->[->+<]<]>>>>>>]",
+                b">]",
+            ]
+            .concat();
+            let ending = compare(&source, &[], &settings, 100_000);
+            let stops = matches!(ending, Some(Ending::AfterTape(_)));
+            assert_eq!(stops, start + far >= 150);
+        }
+    }
+}
+
+/// Two cells that are 8 apart share a register, too. What's known about their
+/// values after a condition has to be true whether that has run or not.
+#[test]
+fn conditions_leave_the_same_values_whether_they_run_or_not() {
+    // All of these begin and end at the first of the two cells.
+    let steps: [&[u8]; 9] = [
+        b"",
+        b"+",
+        b"-",
+        b".",
+        b"[-]+++",
+        b">>>>>>>>+<<<<<<<<",
+        b">>>>>>>>.<<<<<<<<",
+        b"[->>>>>>>>+<<<<<<<<]",
+        b">>>>>>>>[-<<<<<<<<+>>>>>>>>]<<<<<<<<",
+    ];
+    let ends: [&[u8]; 3] = [b".", b"[>>>>>>>>+++<<<<<<<<[-]]", b"[->>>>>>>>++<<<<<<<<]"];
+    let settings = Settings {
+        tape: NonZeroUsize::new(9).unwrap(),
+        ..Settings::default()
+    };
+    // In each round, this reads both cells and one for the condition.
+    let mut input = Vec::new();
+    for first in [0, 1, 254, 255] {
+        for second in [0, 1, 255] {
+            input.extend([1, first, 0, second, 1, first, 1, second]);
+        }
+    }
+    for i in 0..steps.len().pow(3) * ends.len() {
+        let step = |nth: u32| steps[i / 9_usize.pow(nth) % 9];
+        let source = [
+            &b">>,[<<,>,>>>>>>>,<<<<<<<<"[..],
+            step(0),
+            b">[<",
+            step(1),
+            step(2),
+            b">[-]]<",
+            ends[i / 9_usize.pow(3)],
+            b".>>>>>>>>.<<<<<<<<>>,]",
+        ]
+        .concat();
+        let ending = compare(&source, &input, &settings, 1_000_000);
+        assert_eq!(ending, Some(Ending::Finished));
+    }
+}
+
+#[test]
+fn random_divisions_end_with_the_same_cells() {
+    compare_pieces(0x6469_7669_6465_7321, |random, source| {
+        random.division(source);
+    });
+}
+
+#[test]
+fn divisions_do_the_same_at_once_whatever_their_cells_hold() {
+    let settings = Settings {
+        tape: NonZeroUsize::new(8).unwrap(),
+        ..Settings::default()
+    };
+    for text in &DIVISIONS[..4] {
+        let copies = text.starts_with(b"[->+>-");
+        let cells = 6 + usize::from(copies);
+        // A loop around it, so that it can be compiled, then print all cells.
+        let source = [
+            &b",[[-]"[..],
+            &b",>".repeat(cells),
+            &b"<".repeat(cells),
+            text,
+            &b".>".repeat(cells),
+            &b"<".repeat(cells),
+            b",]",
+        ]
+        .concat();
+        for number in [0, 1, 2, 5, 6, 7, 12, 255] {
+            for divisor in [0, 1, 2, 3, 6, 250, 255] {
+                for remainder in [0, 1, 2, 5, 255] {
+                    for zeros in [[0, 0], [1, 0], [0, 1]] {
+                        let mut input = vec![1, number];
+                        input.extend(copies.then_some(7));
+                        input.extend([divisor, remainder, 254]);
+                        input.extend(zeros);
+                        input.push(1);
+                        input.extend_from_within(1..=cells);
+                        compare(&source, &input, &settings, 8_000);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Each of these needs a check that is easy to forget: a move beyond the cells

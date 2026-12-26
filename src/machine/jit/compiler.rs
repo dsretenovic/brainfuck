@@ -12,7 +12,7 @@ use std::rc::Rc;
 use super::MARGIN;
 use super::arch::{Assembler, Jump, Register};
 use crate::program::nest::{self, Item, Kind, Long, Window};
-use crate::program::{Action, Program};
+use crate::program::{Action, Division, Program};
 
 type Items = [(Kind, Item)];
 
@@ -43,6 +43,8 @@ pub struct Functions {
     pub leave: usize,
     /// Runs another loop.
     pub run: usize,
+    /// Runs a loop that divides.
+    pub divide: usize,
     /// Prints a byte when there's no room for it.
     pub print: usize,
     /// Reads a byte when none is waiting.
@@ -517,7 +519,14 @@ impl Compiler<'_> {
             size: 1,
             lap: nest.lap(),
         };
-        if info.way.compiles() {
+        if let Some(division) = nest.division {
+            let item = Item {
+                index: index as u32,
+                ..Item::default()
+            };
+            info.items = vec![(Kind::Divide, item)];
+            info.uses = Some(Uses::of(division));
+        } else if info.way.compiles() {
             let mut items = Vec::new();
             if nest.long {
                 let long = Long::of(self.program, nest).unwrap_or_else(|| {
@@ -551,7 +560,7 @@ impl Compiler<'_> {
                 (info.way, info.size) = (Way::Call, 1);
             }
         }
-        if info.way.compiles() {
+        if info.way.compiles() && info.uses.is_none() {
             let (mut uses, count, at) = self.survey(&info.items);
             if count == info.items.len() {
                 info.total = at + info.shift;
@@ -694,6 +703,20 @@ fn goes_back(items: &Items) -> bool {
 }
 
 impl Uses {
+    /// What a loop that divides does all at once.
+    fn of(division: Division) -> Self {
+        let mut uses = Self::default();
+        let last = division.reach() as i32;
+        uses.reach(0, (0, last));
+        for at in 1..=last - 2 {
+            uses.write(at);
+        }
+        uses.read(last - 1);
+        uses.read(last);
+        uses.write(0).end = Some(0);
+        uses
+    }
+
     fn reach(&mut self, at: i32, (left, right): Bounds) {
         self.bounds.0 = self.bounds.0.min(at + left);
         self.bounds.1 = self.bounds.1.max(at + right);
@@ -1235,6 +1258,7 @@ impl Compiler<'_> {
                     i += inside.len() + 1;
                 }
                 Kind::Rungs | Kind::Down => i += self.ladder(&items[i..]),
+                Kind::Divide => self.divide(item.index),
                 Kind::Output => self.print(to),
                 Kind::Input => self.read(to),
                 Kind::Loop => self.inner(item, rest),
@@ -1353,9 +1377,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// A register with just the value of the current cell.
-    fn trimmed(&mut self) -> Register {
-        let at = self.at;
+    /// A register with just the value of a cell.
+    fn trimmed(&mut self, at: i32) -> Register {
         self.value(at, &[]);
         self.own(at);
         let Held(register, _) = self.value(at, &[]) else {
@@ -1382,7 +1405,7 @@ impl Compiler<'_> {
             self.put(self.at, Known(number - taken));
             return count;
         }
-        let value = self.trimmed();
+        let value = self.trimmed(self.at);
         if !rungs.is_empty() {
             let taken = self.register(&[value]);
             self.code.smaller(taken, value, most);
@@ -1392,11 +1415,81 @@ impl Compiler<'_> {
             }
             self.users[taken.index()] -= 1;
         }
-        let value = self.trimmed();
+        let value = self.trimmed(self.at);
         self.code.reduce(value, value, most);
         self.facts[value.index()].nonzero = false;
         self.put(self.at, Held(value, 0));
         count
+    }
+
+    /// Runs a loop that divides all at once, or leaves if that's not possible. Its
+    /// cell isn't 0.
+    fn divide(&mut self, nest: u32) {
+        let nest = &self.program.nests[nest as usize];
+        let Some(division) = nest.division else {
+            unreachable!("there's only an item for loops that divide")
+        };
+        let Division {
+            copies,
+            rest,
+            least,
+        } = division;
+        let at = self.at;
+        let exit = Exit {
+            back: -at,
+            ..Exit::at(nest.start as u32 + 1)
+        };
+        let divisor = at + 1 + i32::from(copies);
+        let (remainder, quotient) = (divisor + 1, divisor + 2);
+        for zero in [quotient + 1, quotient + 2] {
+            if let Some(jump) = self.test(zero, false) {
+                self.leave(jump, exit);
+            }
+        }
+        // None of these registers can be taken for something else now.
+        let [number, by, before] = [at, divisor, remainder].map(|at| {
+            let register = self.trimmed(at);
+            self.users[register.index()] += 1;
+            register
+        });
+        let period = self.register(&[]);
+        self.users[period.index()] += 1;
+        let result = self.register(&[]);
+        self.users[result.index()] += 1;
+
+        // All of the sum has to fit into the remainder.
+        self.code.sum_up(period, by, before);
+        let jump = self.code.exceeds(period);
+        self.leave(jump, exit);
+        let jump = self.code.test(by, 0, true, true);
+        self.leave(jump, exit);
+        let fewest = rest + least;
+        if fewest > 1 {
+            let jump = self.code.is_below(period, fewest.into());
+            self.leave(jump, exit);
+        }
+        self.code
+            .divide([result, before], [number, before], rest.into(), period);
+        self.code.subtract(by, period, before);
+        self.facts[before.index()] = Facts {
+            trimmed: true,
+            nonzero: false,
+        };
+        self.facts[by.index()] = Facts {
+            trimmed: true,
+            nonzero: true,
+        };
+        self.facts[result.index()] = Facts::default();
+        self.put(remainder, Held(before, rest.into()));
+        self.put(divisor, Held(by, 0));
+        self.mix_in(quotient, result, 1, 0);
+        if copies {
+            self.mix_in(at + 1, number, 1, 0);
+        }
+        self.put(at, Known(0));
+        for register in [number, by, before, period, result] {
+            self.users[register.index()] -= 1;
+        }
     }
 
     /// Leaves if the cell isn't 0. The steps go on with this one, which starts

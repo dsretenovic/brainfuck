@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{Relaxed, Release};
 
 use crate::program::nest::Nest;
-use crate::program::{Action, Program, Step, Transfer};
+use crate::program::{Action, Division, Program, Step, Transfer};
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 mod jit;
@@ -596,6 +596,11 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
                         jump!(end as usize + 1);
                     }
                 }
+                Action::Divide { end, division } => {
+                    if *cell == zero || divide(&mut tape.cells[pointer..], division) {
+                        jump!(end as usize + 1);
+                    }
+                }
                 Action::AddClose {
                     start,
                     amount,
@@ -891,6 +896,48 @@ cell! {
     }
     u16 {}
     u32 {}
+}
+
+/// Runs a loop that divides all at once, if that's possible. The first of these
+/// cells is its own, and isn't 0.
+#[inline]
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
+fn divide<C: Cell>(cells: &mut [C], division: Division) -> bool {
+    let Division {
+        copies,
+        rest,
+        least,
+    } = division;
+    let Some(([number, copy], _)) = cells.split_first_chunk() else {
+        return false;
+    };
+    let (number, copy) = (*number, *copy);
+    let after = 1 + usize::from(copies);
+    let Some([divisor, remainder, quotient, zeros @ ..]) = cells
+        .get_mut(after..)
+        .and_then(|cells| cells.first_chunk_mut::<5>())
+    else {
+        return false;
+    };
+    let value = |cell: C| u64::from(cell.times(1));
+    let cell = |value: u64| C::default().plus(value as u32);
+    let [now, by, before] = [number, *divisor, *remainder].map(value);
+    let (rest, sum) = (u64::from(rest), by + before);
+    // All of the sum has to fit into the remainder.
+    let fits = by != 0 && sum <= value(cell(u64::MAX)) && sum >= rest + u64::from(least);
+    if !fits || *zeros != [C::default(); 2] {
+        return false;
+    }
+    let (period, rounds) = (sum - rest, before + now - rest);
+    let left = rounds % period;
+    *quotient = quotient.plus((rounds / period) as u32);
+    *remainder = cell(left + rest);
+    *divisor = cell(period - left);
+    if copies {
+        cells[1] = copy.plus(now as u32);
+    }
+    cells[0] = C::default();
+    true
 }
 
 /// The cells, and what happens at their ends.

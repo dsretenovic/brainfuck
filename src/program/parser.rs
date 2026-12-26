@@ -6,7 +6,7 @@
 //! next. Moves and additions become part of a step in the same way, whatever
 //! came before them. Only brackets and I/O need a decision.
 
-use super::{Action, Program, Step, Transfer, Unmatched, index};
+use super::{Action, Division, Program, Step, Transfer, Unmatched, index};
 
 /// How many bytes to look at together.
 const CHUNK: usize = 64;
@@ -306,6 +306,12 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
             });
         } else {
             program.end_loop(start, end, (left, right));
+            if let -6..=-5 = stride
+                && let Some(division) = Division::of(&program.source[open.offset..])
+            {
+                let end = index(end);
+                program.steps[start].action = Action::Divide { end, division };
+            }
         }
         Last::NOTHING
     }

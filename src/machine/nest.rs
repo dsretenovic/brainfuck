@@ -246,6 +246,8 @@ impl<C: Cell> Routines<C> {
     fn arrive(&self, cells: usize) {
         let routine = if !self.nest.long && self.nest.reach() >= cells {
             stand_aside
+        } else if self.nest.division.is_some() {
+            divide
         } else if self.nest.is_hunt() {
             hunt
         } else {
@@ -258,6 +260,9 @@ impl<C: Cell> Routines<C> {
 
     /// How the machine code of the loop around this one should run it.
     pub fn way(&self, outer: &Self) -> Way {
+        if self.nest.division.is_some() {
+            return Way::Compile;
+        }
         let rare = !self.compiled.get() && self.seen.get() <= outer.seen.get() / RARE;
         match self.state.get() {
             State::New => Way::Leave,
@@ -368,6 +373,8 @@ impl<C: Cell> Routines<C> {
         let fits = nest.reach() < cells;
         let plain = if !fits {
             stand_aside
+        } else if nest.division.is_some() {
+            divide
         } else if nest.is_hunt() {
             hunt
         } else {
@@ -709,6 +716,27 @@ unsafe fn look_up<C: Cell>(
         }
         *cells.add(pointer) = C::default();
         pointer
+    }
+}
+
+/// Runs a loop that divides, all at once if that's possible.
+unsafe fn divide<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe {
+        let from_here = std::slice::from_raw_parts_mut(cells.add(pointer), len - pointer);
+        if nest
+            .division
+            .is_some_and(|division| super::divide(from_here, division))
+        {
+            return pointer;
+        }
+        any(nest, all, cells, len, pointer, shared)
     }
 }
 
@@ -1132,8 +1160,8 @@ impl<C: Cell> Runner<'_, '_, '_, C> {
             let mut i = 0;
             loop {
                 let on = match kind(i) {
-                    // Input and output are never among a routine's items.
-                    Kind::None | Kind::Output | Kind::Input => return true,
+                    // Only the first of these is ever among a routine's items.
+                    Kind::None | Kind::Output | Kind::Input | Kind::Divide => return true,
                     Kind::Add => {
                         self.add(i);
                         true
