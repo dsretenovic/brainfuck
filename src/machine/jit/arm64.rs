@@ -385,6 +385,19 @@ impl Assembler {
         Jump(self.position() - 1)
     }
 
+    /// Looks at a cell. The jump is taken if it has this value.
+    pub fn look_for(&mut self, value: u32, at: i32) -> Jump {
+        self.access(0x3940_0000, 0x3840_0000, A, at);
+        if value <= PART {
+            self.emit(0x7100_001f | value << 10 | A << 5);
+        } else {
+            let wanted = Register::SPARE.0.into();
+            self.number(wanted, value);
+            self.with(0x6b00_0000, ZERO, A, wanted);
+        }
+        self.conditional(EQUAL)
+    }
+
     /// Adds to the cell that [`Assembler::look`] has just looked at.
     pub fn change(&mut self, plus: u32, at: i32) {
         self.sum(A, A, plus);

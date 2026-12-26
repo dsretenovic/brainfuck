@@ -178,14 +178,15 @@ look_up_when_called! {
     "posix_spawnattr_setpgroup" "posix_spawnattr_setsigdefault" "posix_spawnp"
     "pthread_attr_destroy" "pthread_attr_init" "pthread_attr_setstacksize"
     "pthread_create" "pthread_detach" "pthread_get_stackaddr_np"
-    "pthread_get_stacksize_np" "pthread_mutex_destroy" "pthread_mutex_init"
+    "pthread_get_stacksize_np" "pthread_jit_write_protect_np"
+    "pthread_mutex_destroy" "pthread_mutex_init"
     "pthread_mutex_lock" "pthread_mutex_trylock" "pthread_mutex_unlock"
     "pthread_mutexattr_destroy" "pthread_mutexattr_init" "pthread_mutexattr_settype"
     "pthread_self" "pthread_setname_np" "pthread_threadid_np" "read" "readdir"
     "readv" "realloc" "realpath$DARWIN_EXTSN" "sched_yield" "setgid" "setgroups"
     "setitimer" "setpgid" "setsid" "setuid" "sigaction" "sigaddset" "sigaltstack"
-    "sigemptyset" "signal" "strerror_r" "strlen" "sysconf" "waitpid" "write"
-    "writev"
+    "sigemptyset" "signal" "strerror_r" "strlen" "sys_icache_invalidate"
+    "sysconf" "waitpid" "write" "writev"
 }
 
 // `find` gets the function's name in x16 and its slot in x17. It keeps every

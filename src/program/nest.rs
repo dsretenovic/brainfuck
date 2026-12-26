@@ -1114,6 +1114,13 @@ impl Nest {
             && a.plus.wrapping_add(b.plus) == 0
     }
 
+    /// How far each round of such a loop moves, and what it adds to its cell.
+    pub fn hunt(&self) -> Option<(i32, u32)> {
+        let [a, b, ..] = &self.items;
+        let plus = if a.to == 0 { a.plus } else { b.plus };
+        self.is_hunt().then_some((self.shift, plus))
+    }
+
     /// Whether the loop only searches and adds, so that its rounds may be all
     /// the same.
     pub fn retraces(&self) -> bool {

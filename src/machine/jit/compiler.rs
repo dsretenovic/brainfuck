@@ -210,6 +210,19 @@ struct Far {
     back: usize,
 }
 
+/// A loop like `[->+]` that doesn't end within a few cells.
+struct Hunt {
+    jump: Jump,
+    nest: u32,
+    /// What it has added to its first cell, and where that is.
+    plus: u32,
+    start: i32,
+    /// How far to move the pointer afterwards.
+    after: i32,
+    /// Where the code goes on.
+    back: usize,
+}
+
 /// Prints a byte when there's no room for it.
 struct Printing {
     jump: Jump,
@@ -277,6 +290,7 @@ pub struct Compiler<'a> {
     asides: Vec<Aside>,
     leaving: Vec<Leaving>,
     far: Vec<Far>,
+    hunts: Vec<Hunt>,
     /// Jumps to the end from where another function has already left.
     left: Vec<Jump>,
     printing: Vec<Printing>,
@@ -305,6 +319,7 @@ impl<'a> Compiler<'a> {
             asides: Vec::new(),
             leaving: Vec::new(),
             far: Vec::new(),
+            hunts: Vec::new(),
             left: Vec::new(),
             printing: Vec::new(),
             calls: Vec::new(),
@@ -340,6 +355,19 @@ impl<'a> Compiler<'a> {
             self.code.travel(far.after);
             let jump = self.code.jump();
             self.code.land_at(jump, far.back);
+        }
+        for hunt in std::mem::take(&mut self.hunts) {
+            self.code.land(hunt.jump);
+            // The engine starts from the beginning.
+            let first = Register::new(0);
+            self.code.load(first, hunt.start);
+            self.code
+                .store_sum(first, hunt.plus.wrapping_neg(), hunt.start);
+            self.code.travel(hunt.start);
+            self.hand_over(hunt.nest);
+            self.code.travel(hunt.after);
+            let jump = self.code.jump();
+            self.code.land_at(jump, hunt.back);
         }
         for Printing { jump, value, back } in std::mem::take(&mut self.printing) {
             self.code.land(jump);
@@ -1424,6 +1452,12 @@ impl Compiler<'_> {
         if let Some(uses) = info.stays() {
             return self.stay(&info.items, uses, to, true, false);
         }
+        let hunt = self.program.nests[item.index as usize].hunt();
+        if let Some((by, plus)) = hunt.filter(|_| info.way == Way::Call)
+            && by.unsigned_abs() as usize * NEAR <= MARGIN
+        {
+            return self.hunt(item, by, plus, rest);
+        }
         self.flush();
         self.rebase(to);
         if goes_back(rest) {
@@ -1436,13 +1470,60 @@ impl Compiler<'_> {
         let before = self.bounds;
         if info.way == Way::Call {
             self.forget();
-            self.code.pass_number(item.index);
-            self.code.call_with_number(self.functions.run);
-            let jump = self.code.arrive();
-            self.left.push(jump);
+            self.hand_over(item.index);
             self.bounds = (0, 0);
         } else {
             self.wander(info);
+        }
+        self.join(skip, before, item, rest, None);
+    }
+
+    /// Lets the engine run a loop. The pointer's register is at its cell, and
+    /// the tape is up to date.
+    fn hand_over(&mut self, nest: u32) {
+        self.code.pass_number(nest);
+        self.code.call_with_number(self.functions.run);
+        let jump = self.code.arrive();
+        self.left.push(jump);
+    }
+
+    /// Runs a loop like `[->+]`, which hands a value from cell to cell. It ends
+    /// at the first cell that has the same value already.
+    fn hunt(&mut self, item: Item, by: i32, plus: u32, rest: &Items) {
+        self.flush();
+        if goes_back(rest) {
+            self.mark();
+        }
+        if self.is_zero(self.at) == Some(true) {
+            return self.check_next(rest, item.window, None);
+        }
+        let mut skip = self.test(self.at, true);
+        self.add(self.at, plus);
+        self.flush();
+        self.forget();
+        let ahead = self.ahead(rest);
+        let (start, to) = (self.at, self.at + ahead);
+        self.moved(to);
+        let before = self.bounds;
+        let first = skip.take_if(|_| to != 0);
+        let mut found: Vec<_> = first.map(|jump| (jump, start)).into_iter().collect();
+        for at in (1..=NEAR as i32).map(|step| start + step * by) {
+            found.push((self.code.look_for(plus & self.mask, at), at));
+        }
+        let jump = self.code.jump();
+        self.end_search(found, ahead);
+        self.hunts.push(Hunt {
+            jump,
+            nest: item.index,
+            plus,
+            start,
+            after: ahead,
+            back: self.code.position(),
+        });
+        self.code.store_number(0, self.at);
+        self.lose(by);
+        if first.is_some() {
+            self.meet(before);
         }
         self.join(skip, before, item, rest, None);
     }
@@ -1696,20 +1777,28 @@ impl Compiler<'_> {
             self.flush();
             return;
         }
+        let last = self.leftover(&head);
         self.restore(&head, &facts);
-        let known = self.find(0).is_some();
         let (left, right) = self.unsure(cells);
-        if left.is_none() && right.is_none() {
-            if let Some(jump) = self.test(0, false) {
+        let near = left.is_none() && right.is_none();
+        let jump = if let Some((register, plus, trimmed)) = last {
+            Some(self.code.test(register, plus, trimmed, !near))
+        } else {
+            let known = self.find(0).is_some();
+            let jump = self.test(0, !near);
+            if !known && let Some(i) = self.find(0) {
+                self.drop(i);
+            }
+            jump
+        };
+        if near {
+            if let Some(jump) = jump {
                 self.code.land_at(jump, start);
             }
             self.flush();
             return;
         }
-        let done = self.test(0, true);
-        if !known && let Some(i) = self.find(0) {
-            self.drop(i);
-        }
+        let done = jump;
         if let Some(jump) = self.code.check(left, right, false) {
             self.code.land_at(jump, start);
         }
@@ -1719,6 +1808,23 @@ impl Compiler<'_> {
             self.code.land(done);
         }
         self.flush();
+    }
+
+    /// The register that still has the value of the loop's cell after everything
+    /// is as it was at the head, what to add to it, and whether it's trimmed.
+    /// That's only of use if the cell isn't in a register there.
+    fn leftover(&mut self, head: &[Cached]) -> Option<(Register, u32, bool)> {
+        if head.iter().any(|kept| kept.at == 0) {
+            return None;
+        }
+        let i = self.find(0)?;
+        self.save(i);
+        let Held(register, plus) = self.cells[i].value else {
+            return None;
+        };
+        let taken = |kept: &Cached| matches!(kept.value, Held(home, _) if home == register);
+        let trimmed = self.facts[register.index()].trimmed;
+        (!head.iter().any(taken)).then_some((register, plus, trimmed))
     }
 
     /// Moves along the tape until a cell is 0.
@@ -1938,6 +2044,16 @@ impl Compiler<'_> {
             let jump = self.code.jump();
             self.code.land_at(jump, top);
         }
+        self.end_search(found, ahead);
+        if plus == 0
+            && let Some(far) = self.far.last_mut()
+        {
+            far.back = self.code.position();
+        }
+    }
+
+    /// Moves the pointer some cells ahead of the one that a search has found.
+    fn end_search(&mut self, mut found: Vec<(Jump, i32)>, ahead: i32) {
         // The shortest ways are the most common ones, so they need the fewest
         // jumps.
         let mut done = Vec::new();
@@ -1950,11 +2066,6 @@ impl Compiler<'_> {
         }
         for jump in done {
             self.code.land(jump);
-        }
-        if plus == 0
-            && let Some(far) = self.far.last_mut()
-        {
-            far.back = self.code.position();
         }
     }
 }

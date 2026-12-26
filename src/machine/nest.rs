@@ -195,6 +195,9 @@ impl<C: Cell> Routines<C> {
         match self.state.get() {
             State::New => Way::Leave,
             State::Better => Way::Call,
+            State::Trying if self.nest.retraces() && self.work.get() >= SAVED * self.runs.get() => {
+                Way::Call
+            }
             _ if self.seen.get() <= outer.seen.get() / RARE => Way::Aside,
             State::Trying | State::Plain => Way::Compile,
         }
@@ -310,7 +313,7 @@ impl<C: Cell> Routines<C> {
     ///
     /// The first runs may have less to do than those that follow, so there's a
     /// second look before the plain routine is the last word.
-    fn judge(&self, better: Routine<C>, worth: u32, work: impl FnOnce() -> u32) -> bool {
+    fn judge(&self, better: Routine<C>, worth: [u32; 2], work: impl FnOnce() -> u32) -> bool {
         let runs = self.runs.get();
         self.runs.set(runs + 1);
         if runs % REVIEW < TRIALS {
@@ -319,6 +322,7 @@ impl<C: Cell> Routines<C> {
         if runs % REVIEW != TRIALS - 1 {
             return false;
         }
+        let worth = worth[usize::from(self.rounds.is_some())];
         let worth = self.work.replace(0) >= TRIALS * worth;
         if worth {
             self.runs.set(0);
@@ -371,9 +375,12 @@ const TRIALS: u32 = 16;
 const REVIEW: u32 = 1024;
 /// A loop with this many times fewer rounds than the one around it is rare.
 const RARE: u32 = 8;
-/// How many steps or rounds a run has to take on average to be worth it.
-const REMEMBER: u32 = 16;
-const LOOK_UP: u32 = 2;
+/// How many steps or rounds a run has to take on average to be worth it, first
+/// without and then with a JIT.
+const REMEMBER: [u32; 2] = [16, 64];
+const LOOK_UP: [u32; 2] = [2, 16];
+/// How many rounds a run has to save on average to be better than machine code.
+const SAVED: u32 = 4;
 
 /// Finds out whether a loop that stays within a few cells is worth remembering.
 unsafe fn watch<C: Cell>(
@@ -514,8 +521,9 @@ unsafe fn retrace<C: Cell>(
         let step = step.fold(0_u32, |sum, &(_, plus)| sum.wrapping_add(plus));
         let clear = |&(cell, _): &(usize, u32)| ways.iter().all(|w| cell < w.0 || cell > w.1);
         if at == pointer && (step == 1 || step == u32::MAX) && changes.iter().all(clear) {
-            this.hits.set(this.hits.get() + 1);
             let rounds = left.times(step.wrapping_neg());
+            this.hits.set(this.hits.get() + 1);
+            this.work.set(this.work.get().saturating_add(rounds));
             for &(cell, plus) in changes {
                 let cell = cells.add(cell);
                 *cell = (*cell).plus(plus.wrapping_mul(rounds));
@@ -595,13 +603,11 @@ unsafe fn hunt<C: Cell>(
     shared: &mut Shared<C>,
 ) -> usize {
     unsafe {
-        let by = nest.shift as isize;
-        let hand = nest.items[0].plus.wrapping_add(nest.items[1].plus);
-        debug_assert_eq!(hand, 0);
-        let plus = nest.items[usize::from(nest.items[0].to == 0)].plus;
-        let wanted = C::default().plus(plus.wrapping_neg());
+        let (by, plus) = nest.hunt().unwrap_unchecked();
+        let by = by as isize;
+        let wanted = C::default().plus(plus);
         let first = cells.add(pointer);
-        *first = (*first).plus(plus.wrapping_neg());
+        *first = (*first).plus(plus);
         let next = pointer.wrapping_add_signed(by);
         let at = if next < len {
             C::far(cells, len, next, by, wanted)
@@ -610,7 +616,7 @@ unsafe fn hunt<C: Cell>(
         };
         let found = next < len && *cells.add(at) == wanted;
         let last = cells.add(at);
-        *last = (*last).plus(plus);
+        *last = (*last).plus(plus.wrapping_neg());
         if found {
             return at;
         }
