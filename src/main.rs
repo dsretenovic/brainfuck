@@ -86,15 +86,20 @@ fn read(file: &Path) -> io::Result<Vec<u8>> {
 
 /// Runs the program in a file, or says why it couldn't or stopped.
 fn run_file(file: &Path, settings: &Settings) -> Result<(), String> {
-    let (name, source) = if file == Path::new("-") {
+    let standard_input = file.as_os_str() == "-";
+    let source = if standard_input {
         let mut source = Vec::new();
-        let read = io::stdin().read_to_end(&mut source);
-        ("<stdin>".into(), read.map(|_| source))
+        io::stdin().read_to_end(&mut source).map(|_| source)
     } else {
-        (file.to_string_lossy(), read(file))
+        read(file)
     };
-    let source = source.map_err(|error| format!("can't read {name}: {error}"))?;
-    let at = |offset| format!("{name}:{}", Location::of(&source, offset));
+    // Only messages need it, and most runs have none.
+    let name = || match standard_input {
+        true => "<stdin>".into(),
+        false => file.to_string_lossy(),
+    };
+    let source = source.map_err(|error| format!("can't read {}: {error}", name()))?;
+    let at = |offset| format!("{}:{}", name(), Location::of(&source, offset));
 
     let program = Program::parse(&source).map_err(|brackets| unmatched(&brackets, at))?;
     // The process is about to end, which frees a large program much faster than

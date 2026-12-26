@@ -745,6 +745,24 @@ impl Assembler {
         full
     }
 
+    /// Takes the next byte that's waiting to be read. If there's none, the jump is
+    /// taken instead. The first number is where what's shared has an address, and
+    /// the second one where the next byte's address is from there. The end comes
+    /// right after that.
+    pub fn take(&mut self, to: Register, [io, next]: [usize; 2]) -> Jump {
+        let (io, next) = (io as u32 / 8, next as u32 / 8);
+        self.failed |= io > PART || next >= 64;
+        // ldr x0, [SHARED, io] and ldp A, VALUE, [x0, next]
+        self.emit(0xf940_0000 | io << 10 | SHARED << 5);
+        self.emit(0xa940_0000 | next << 15 | VALUE << 10 | A);
+        self.with(0xeb00_0000, ZERO, A, VALUE);
+        let empty = self.conditional(EQUAL);
+        // ldrb to, [A], #1 and str A, [x0, next]
+        self.emit(0x3840_1400 | A << 5 | u32::from(to.0));
+        self.emit(0xf900_0000 | next << 10 | A);
+        empty
+    }
+
     /// Calls a function with what's shared and the value that has just been
     /// passed. The first jump has to lead to [`Assembler::keep_registers`], and
     /// the second one is taken if the function returns 0.

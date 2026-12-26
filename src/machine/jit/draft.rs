@@ -73,7 +73,7 @@ struct Parts {
 
 struct Writer<'a> {
     program: &'a Program<'a>,
-    far: usize,
+    functions: &'a Functions,
     code: Assembler,
     places: Vec<u32>,
     parts: Parts,
@@ -91,6 +91,8 @@ struct Writer<'a> {
     /// The jumps for a byte that there's no room for, where to go on after it,
     /// and its cell.
     full: Vec<(Jump, usize, i32)>,
+    /// The same if no byte is waiting to be read.
+    empty: Vec<(Jump, usize, i32)>,
     /// The jumps for counters that are over, and which loop's they are.
     over: Vec<(Jump, usize)>,
     /// Where the code begins that some of these jumps are in.
@@ -103,7 +105,7 @@ impl Draft {
         let count = program.steps.len();
         let mut writer = Writer {
             program,
-            far: functions.far,
+            functions,
             code: Assembler::with_room(scale, 128 + 8 * count),
             places: vec![NOWHERE; count + 1],
             parts: Parts::default(),
@@ -114,10 +116,11 @@ impl Draft {
             known: Some((0, Known::Number(0))),
             outside: Vec::new(),
             full: Vec::new(),
+            empty: Vec::new(),
             over: Vec::new(),
             since: 0,
         };
-        writer.begin(functions);
+        writer.begin();
         let mut next = 0;
         while next < count {
             next = writer.steps(next)?;
@@ -146,7 +149,8 @@ impl Draft {
 }
 
 impl Writer<'_> {
-    fn begin(&mut self, functions: &Functions) {
+    fn begin(&mut self) {
+        let functions = self.functions;
         self.code.enter_somewhere();
         self.parts.leave = self.code.position();
         self.code.finish();
@@ -198,6 +202,15 @@ impl Writer<'_> {
             self.code.land(full);
             self.code.call_part(self.parts.print);
             self.code.load(VALUE, at);
+            let back = self.code.jump();
+            self.code.land_at(back, next);
+        }
+        for (empty, next, at) in std::mem::take(&mut self.empty) {
+            self.code.land(empty);
+            self.code.load(VALUE, at);
+            self.code.pass_sum(VALUE, 0);
+            self.code.call_part(self.parts.read);
+            self.code.receive(VALUE);
             let back = self.code.jump();
             self.code.land_at(back, next);
         }
@@ -388,10 +401,8 @@ impl Writer<'_> {
                 self.full.push((full, self.code.position(), at));
             }
             Action::Input => {
-                self.load();
-                self.code.pass_sum(VALUE, 0);
-                self.code.call_part(self.parts.read);
-                self.code.receive(VALUE);
+                let empty = self.code.take(VALUE, self.functions.input);
+                self.empty.push((empty, self.code.position(), at));
                 self.code.store(VALUE, at);
                 self.known = Some((at, Known::There { trimmed: true }));
             }
@@ -449,7 +460,7 @@ impl Writer<'_> {
         let done = self.jump_if_zero();
         let near: [_; NEAR] = std::array::from_fn(|i| self.code.look((i as i32 + 1) * by));
         self.code.travel(NEAR as i32 * by);
-        self.code.call_to_travel(self.far, by);
+        self.code.call_to_travel(self.functions.far, by);
         let mut arrived = [None; NEAR];
         arrived[0] = Some(self.code.jump());
         for i in (0..NEAR).rev() {

@@ -192,12 +192,7 @@ fn only_a_file(argument: &OsStr) -> Option<PathBuf> {
 }
 
 /// Parses command-line arguments, without the executable's name.
-pub fn parse_args<I, S>(args: I) -> Result<CliCommand, clap::Error>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<OsString>,
-{
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+pub fn parse_args(args: Vec<OsString>) -> Result<CliCommand, clap::Error> {
     if let [argument] = &args[..]
         && let Some(file) = only_a_file(argument)
     {
@@ -425,8 +420,12 @@ fn write_section(help: &mut StyledStr, heading: &str, rows: &[Row]) {
 mod tests {
     use super::*;
 
+    fn parse(args: &[&str]) -> CliCommand {
+        parse_args(args.iter().map(Into::into).collect()).unwrap()
+    }
+
     fn settings(args: &[&str]) -> Settings {
-        match parse_args(args.iter().copied()).unwrap() {
+        match parse(args) {
             CliCommand::Run(file, settings) => {
                 assert_eq!(file, PathBuf::from("program.bf"));
                 settings
@@ -473,7 +472,7 @@ mod tests {
     fn after_two_dashes_everything_is_a_file() {
         for name in ["--no-color", "--wrap", "update"] {
             let expected = CliCommand::Run(name.into(), Settings::default());
-            assert_eq!(parse_args(["--", name]).unwrap(), expected);
+            assert_eq!(parse(&["--", name]), expected);
         }
     }
 
@@ -489,7 +488,7 @@ mod tests {
                 vec!["--no-color", name],
                 vec![name, "--no-color"],
             ] {
-                assert_eq!(parse_args(&args).unwrap(), command, "{args:?}");
+                assert_eq!(parse(&args), command, "{args:?}");
             }
         }
     }

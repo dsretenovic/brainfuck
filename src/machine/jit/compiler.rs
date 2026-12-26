@@ -45,9 +45,11 @@ pub struct Functions {
     pub run: usize,
     /// Prints a byte when there's no room for it.
     pub print: usize,
-    /// Reads a byte.
+    /// Reads a byte when none is waiting.
     pub read: usize,
     pub round: usize,
+    /// Where the ones that are waiting are, for [`Assembler::take`].
+    pub input: [usize; 2],
 }
 
 /// How the steps go on when compiled code leaves.
@@ -264,6 +266,17 @@ struct Printing {
     back: usize,
 }
 
+/// Reads a byte when none is waiting.
+struct Reading {
+    jump: Jump,
+    /// The cell, its value if that isn't on the tape, and where the next one has
+    /// to be.
+    at: i32,
+    before: Option<Value>,
+    to: Register,
+    back: usize,
+}
+
 /// What the compiler knows at some point of the code.
 #[derive(Clone)]
 struct State {
@@ -330,6 +343,7 @@ pub struct Compiler<'a> {
     /// Jumps to the end from where another function has already left.
     left: Vec<Jump>,
     printing: Vec<Printing>,
+    reading: Vec<Reading>,
     /// Calls that keep all registers.
     calls: Vec<Jump>,
 }
@@ -360,6 +374,7 @@ impl<'a> Compiler<'a> {
             hunts: Vec::new(),
             left: Vec::new(),
             printing: Vec::new(),
+            reading: Vec::new(),
             calls: Vec::new(),
         }
     }
@@ -416,6 +431,20 @@ impl<'a> Compiler<'a> {
             self.call(self.functions.print);
             let jump = self.code.jump();
             self.code.land_at(jump, back);
+        }
+        for reading in std::mem::take(&mut self.reading) {
+            self.code.land(reading.jump);
+            match reading.before {
+                Some(value) => self.pass(value),
+                None => {
+                    self.code.load(reading.to, reading.at);
+                    self.code.pass_sum(reading.to, 0);
+                }
+            }
+            self.call(self.functions.read);
+            self.code.receive(reading.to);
+            let jump = self.code.jump();
+            self.code.land_at(jump, reading.back);
         }
         if !self.calls.is_empty() {
             for call in std::mem::take(&mut self.calls) {
@@ -1242,11 +1271,17 @@ impl Compiler<'_> {
     }
 
     fn read(&mut self, at: i32) {
-        let value = self.value(at, &[]);
-        self.pass(value);
-        self.call(self.functions.read);
+        let before = self.find(at).map(|cell| self.cells[cell].value);
         let to = self.target(at, &[]);
-        self.code.receive(to);
+        let jump = self.code.take(to, self.functions.input);
+        let back = self.code.position();
+        self.reading.push(Reading {
+            jump,
+            at,
+            before,
+            to,
+            back,
+        });
         self.facts[to.index()] = Facts {
             trimmed: true,
             nonzero: false,

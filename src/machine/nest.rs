@@ -9,7 +9,7 @@ mod wide;
 
 use std::cell::{Cell as Changing, OnceCell};
 
-use super::jit::{self, Jit, Seen, Way};
+use super::jit::{self, Jit, Way};
 use super::{Cell, Io, LoopCache, MOVES, TRIAL, WARMUP};
 use crate::program::nest::{Block, CARRIED, COUNTED, ITEMS, Item, Kind, Nest, Window, shape};
 use crate::program::{LOCAL_CELLS, Program};
@@ -174,6 +174,21 @@ unsafe fn choose<C: Cell>(
     }
 }
 
+/// What a loop has done in a draft.
+pub struct Seen {
+    /// Its first step.
+    pub start: usize,
+    /// The loop around it, by its place among all that were asked for.
+    pub outer: Option<usize>,
+    pub rounds: u64,
+    /// How many steps ran in it and in the loops in it.
+    pub steps: u64,
+    /// How often the loop around it had gone around until then, so it ran at most
+    /// as often, and how often it has by now.
+    pub counted: u64,
+    pub runs: u64,
+}
+
 impl<C: Cell> Routines<C> {
     /// With a JIT, a loop is compiled when it runs for the first time, and again
     /// once its code has left for a new loop as often as this.
@@ -215,8 +230,7 @@ impl<C: Cell> Routines<C> {
         if self.state.get() == State::Plain
             && self.runs.get() == 0
             && !covered
-            && seen.runs >= FEW
-            && seen.steps >= seen.runs * MANY
+            && seen.steps >= seen.counted * if seen.runs < FEW { LONG } else { MANY }
             && let Some(left) = self.nest.local().filter(|_| cells >= LOCAL_CELLS)
         {
             self.left.set(left);
@@ -450,9 +464,10 @@ const RARE: u32 = 8;
 /// a JIT.
 const REMEMBER: u32 = 16;
 const LOOK_UP: u32 = 2;
-/// How many steps make it worth it to remember a loop with a JIT, and after how
-/// many runs that's clear.
+/// How many steps a run has to take on average to be worth it with a JIT, and how
+/// many as long as there have only been a few runs.
 const MANY: u64 = 64;
+const LONG: u64 = 1024;
 const FEW: u64 = 8;
 
 /// Finds out whether a loop that stays within a few cells is worth remembering.

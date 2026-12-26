@@ -21,6 +21,8 @@ fn both(source: &str) -> [Program<'_>; 2] {
     compiled.patience = Patience {
         draft: 0,
         worth: 0,
+        first: 0,
+        rounds: 0,
         ..Patience::default()
     };
     [parse(source), compiled]

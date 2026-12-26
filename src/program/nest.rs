@@ -1468,6 +1468,30 @@ mod tests {
         }
     }
 
+    /// Such a loop has no routine, so nothing would run it if this failed.
+    #[test]
+    fn a_loop_of_any_length_can_be_worked_out() {
+        for name in ["collatz", "dbfi", "isort", "rot13", "sierpinski", "wc"] {
+            let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/cristofani");
+            let source = std::fs::read(format!("{folder}/{name}.b")).unwrap();
+            let mut program = Program::parse(&source).unwrap();
+            let mut long = 0;
+            let mut step = 0;
+            while step < program.steps.len() {
+                if let Action::Open(end) = program.steps[step].action {
+                    program.work_out_loop(step, end as usize, false);
+                    step = end as usize;
+                }
+                step += 1;
+            }
+            for nest in program.nests.iter().filter(|nest| nest.long) {
+                assert!(Long::of(&program, nest).is_some(), "{name}: {}", nest.start);
+                long += 1;
+            }
+            assert!(long > 0, "{name}");
+        }
+    }
+
     #[test]
     fn a_loop_is_watched_unless_it_surely_gets_somewhere() {
         assert!(nest("[-->+<]").repeats);

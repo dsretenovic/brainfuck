@@ -46,13 +46,12 @@ pub fn input() -> Box<dyn Read> {
 /// input, on exit and on errors.
 pub fn output() -> Box<dyn Output> {
     let stdout = stdout();
-    let terminal = stdout.is_terminal();
-    if terminal && cfg!(windows) {
-        Box::new(Text::new(Immediate(stdout)))
-    } else if terminal && !TIMED {
-        Box::new(Immediate(stdout))
-    } else {
+    if TIMED || !stdout.is_terminal() {
         Box::new(Blocks::new(stdout))
+    } else if cfg!(windows) {
+        Box::new(Text::new(Immediate(stdout)))
+    } else {
+        Box::new(Immediate(stdout))
     }
 }
 

@@ -31,7 +31,7 @@ extern "C" fn main(count: c_int, arguments: *const *const c_char) -> c_int {
     signal(SIGPIPE, SIG_IGN);
     let count = usize::try_from(count).unwrap_or(0);
     let arguments = (1..count).map(|index| {
-        let mut argument = Vec::new();
+        let mut argument = Vec::with_capacity(128);
         // SAFETY: the system passes `count` pointers to text that ends in a 0
         // and stays there until the process ends.
         unsafe {
@@ -91,8 +91,8 @@ look_up_when_called! {
     "dispatch_semaphore_create" "dispatch_semaphore_signal"
     "dispatch_semaphore_wait" "dispatch_time" "dup" "dup2" "execvp" "fcntl" "fork"
     "free" "fstat" "getcwd" "getenv" "ioctl" "isatty" "malloc" "memcmp" "memcpy"
-    "memmove" "mmap" "mprotect" "munmap" "nanosleep" "open" "opendir" "pause" "pipe"
-    "poll" "posix_memalign" "posix_spawn_file_actions_adddup2"
+    "memmove" "memset" "mmap" "mprotect" "munmap" "nanosleep" "open" "opendir"
+    "pause" "pipe" "poll" "posix_memalign" "posix_spawn_file_actions_adddup2"
     "posix_spawn_file_actions_destroy" "posix_spawn_file_actions_init"
     "posix_spawnattr_destroy" "posix_spawnattr_init" "posix_spawnattr_setflags"
     "posix_spawnattr_setpgroup" "posix_spawnattr_setsigdefault" "posix_spawnp"

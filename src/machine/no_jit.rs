@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use super::nest::{Routines, Shared};
-use super::{Cell, Place, Stop};
+use super::nest::{Routines, Seen, Shared};
+use super::{Cell, Chosen, Place, Ran, Stop};
 use crate::program::Program;
 use crate::program::nest::Nest;
 
@@ -55,28 +55,6 @@ impl Draft {
     ) -> Result<Ran, Stop> {
         Ok(Ran::Steps(place))
     }
-}
-
-pub struct Chosen {
-    pub start: usize,
-    pub end: usize,
-    pub loops: Range<usize>,
-    pub repeats: bool,
-}
-
-pub struct Seen {
-    pub start: usize,
-    pub outer: Option<usize>,
-    pub rounds: u64,
-    pub runs: u64,
-    pub steps: u64,
-}
-
-/// What a draft needs before it can go on.
-pub enum Ran {
-    Done,
-    Steps(Place),
-    Over(Place),
 }
 
 pub unsafe fn enter<C: Cell>(

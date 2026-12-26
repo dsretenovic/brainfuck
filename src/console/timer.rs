@@ -6,7 +6,8 @@
 //!
 //! A program may also stop printing and compute for hours, so even part of a block
 //! has to reach the reader promptly. A thread could see to that, but starting one
-//! takes longer than many programs run.
+//! takes longer than many programs run. Even the timer only starts once a program
+//! has run for a moment.
 
 use std::cell::UnsafeCell;
 use std::ffi::{c_int, c_void};
@@ -51,6 +52,9 @@ static ROOM: Room = Room::none();
 struct Block {
     /// Where the bytes that still have to be written start.
     start: usize,
+    /// Whether the program has only just begun. What it prints can wait then,
+    /// even without the timer.
+    early: bool,
     /// Whether the timer is running.
     timed: bool,
     /// Nothing until the first block is full or the timer has gone off: many
@@ -118,6 +122,7 @@ static SHARED: Shared = Shared {
     locked: AtomicBool::new(false),
     block: UnsafeCell::new(Block {
         start: 0,
+        early: true,
         timed: false,
         pace: None,
     }),
@@ -137,9 +142,13 @@ impl Block {
     fn clear(&mut self) {
         self.start = 0;
         let size = self.pace.as_ref().map_or(SIZE, |pace| pace.size);
-        self.timed = self.timed || size > 1 && start();
-        // Without the timer, nothing can wait.
-        let room = if self.timed { size - 1 } else { 0 };
+        self.timed = self.timed || size > 1 && !self.early && start();
+        // Later nothing can wait without the timer.
+        let room = if self.timed || self.early {
+            size - 1
+        } else {
+            0
+        };
         let first = BYTES.0.get().cast::<u8>();
         // SAFETY: only the program writes to the bytes from now on.
         unsafe { ROOM.open(first, first.add(room)) };
@@ -202,12 +211,6 @@ pub(super) struct Blocks {
 
 impl Blocks {
     pub fn new(output: Standard) -> Self {
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            // This Mac looks a function up when it's first called, as `start.rs`
-            // says, and `late` isn't allowed to do that.
-            // SAFETY: it's 0 bytes, and there's no file -1.
-            unsafe { write(-1, ptr::null(), 0) };
-        }
         SHARED.with(Block::clear);
         Self { output }
     }
@@ -249,5 +252,26 @@ impl Write for Blocks {
 impl Output for Blocks {
     fn room(&self) -> &'static Room {
         &ROOM
+    }
+
+    fn be_prompt(&mut self) -> io::Result<()> {
+        SHARED.with(|block| {
+            if !block.early {
+                return Ok(());
+            }
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                // This Mac looks a function up when it's first called, as
+                // `start.rs` says, and `late` isn't allowed to do that.
+                // SAFETY: it's 0 bytes, and there's no file -1.
+                unsafe { write(-1, ptr::null(), 0) };
+            }
+            block.early = false;
+            block.timed = start();
+            if block.timed {
+                Ok(())
+            } else {
+                self.write_out(block)
+            }
+        })
     }
 }

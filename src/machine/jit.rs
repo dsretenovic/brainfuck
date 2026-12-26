@@ -11,6 +11,7 @@ mod compiler;
 mod draft;
 mod memory;
 
+use std::mem::offset_of;
 use std::ops::Range;
 
 use arch::{Assembler, Round};
@@ -18,8 +19,8 @@ use compiler::{Compiler, Exit, Functions};
 use draft::Loop;
 use memory::Memory;
 
-use super::nest::{LEFT, Routines, Shared};
-use super::{Cell, Place, Room, Stop, WARMUP};
+use super::nest::{LEFT, Routines, Seen, Shared};
+use super::{Cell, Chosen, Io, Place, Ran, Room, Stop, WARMUP};
 use crate::program::Program;
 use crate::program::nest::Nest;
 pub use compiler::Way;
@@ -83,6 +84,7 @@ fn functions<C: Cell>() -> Functions {
         print: print::<C> as *const () as usize,
         read: read::<C> as *const () as usize,
         round: round::<C> as *const () as usize,
+        input: [offset_of!(Shared<C>, io), offset_of!(Io, input.waiting)],
     }
 }
 
@@ -117,6 +119,8 @@ pub struct Draft {
     counts: Vec<Count>,
     /// How many more rounds each loop goes before somebody looks at it again.
     counters: Vec<i32>,
+    /// Whether a loop has been chosen.
+    begun: bool,
 }
 
 /// How often a loop has gone around.
@@ -126,44 +130,11 @@ struct Count {
     before: u64,
     /// And to what.
     set: i32,
-    /// Whether it runs with its routine.
-    linked: bool,
+    /// How often the loop around it had gone around when it got its routine. Its
+    /// own rounds aren't counted any more then.
+    linked: Option<u64>,
     /// Where the pointer was when its counter was over for the last time.
     pointer: Option<usize>,
-}
-
-/// A loop that's worth more than a draft.
-pub struct Chosen {
-    /// Its first and last step.
-    pub start: usize,
-    pub end: usize,
-    /// This loop and those in it, by number.
-    pub loops: Range<usize>,
-    /// Whether its rounds may repeat.
-    pub repeats: bool,
-}
-
-/// What a loop has done in a draft.
-pub struct Seen {
-    /// Its first step.
-    pub start: usize,
-    /// The loop around it, by its place among all that were asked for.
-    pub outer: Option<usize>,
-    pub rounds: u64,
-    /// How often the loop around it has gone around, so it ran at most as often.
-    pub runs: u64,
-    /// How many steps ran in it and in the loops in it.
-    pub steps: u64,
-}
-
-/// What a draft needs before it can go on.
-pub enum Ran {
-    /// The program has ended.
-    Done,
-    /// The next steps have to run without it.
-    Steps(Place),
-    /// A loop's counter is over.
-    Over(Place),
 }
 
 impl Draft {
@@ -177,6 +148,7 @@ impl Draft {
             counts: Vec::with_capacity(draft.loops.len()),
             counters: Vec::with_capacity(draft.loops.len()),
             loops: draft.loops,
+            begun: false,
         };
         // How many steps a round takes if each loop goes around a few times.
         let mut steps: Vec<u64> = new.loops.iter().map(|l| l.steps.into()).collect();
@@ -192,7 +164,7 @@ impl Draft {
             new.counts.push(Count {
                 before: 0,
                 set,
-                linked: false,
+                linked: None,
                 pointer: None,
             });
             new.counters.push(set);
@@ -206,6 +178,13 @@ impl Draft {
         worth(start, end, program)
     }
 
+    /// How often the loop around this one has gone around.
+    fn runs(&self, index: usize) -> u64 {
+        self.loops[index]
+            .outer
+            .map_or(1, |outer| self.rounds(outer))
+    }
+
     /// How many rounds a loop has run without its routine.
     fn rounds(&self, index: usize) -> u64 {
         let Count { before, set, .. } = self.counts[index];
@@ -216,7 +195,7 @@ impl Draft {
     fn steps(&self, mut loops: Range<usize>) -> u64 {
         let mut steps = 0;
         while let Some(index) = loops.next() {
-            if self.counts[index].linked {
+            if self.counts[index].linked.is_some() {
                 loops.start = self.loops[index].next;
             } else {
                 steps += self.rounds(index) * u64::from(self.loops[index].steps);
@@ -229,7 +208,7 @@ impl Draft {
     /// that starts here is over: that one, or one around it.
     pub fn choose(&mut self, start: usize, pointer: usize, program: &Program) -> Option<Chosen> {
         let first = self.loops.binary_search_by_key(&start, |l| l.start).ok()?;
-        if self.counts[first].linked {
+        if self.counts[first].linked.is_some() {
             // It has been, but nothing else can run it.
             self.set_counter(first, u64::MAX);
             return None;
@@ -238,10 +217,18 @@ impl Draft {
         let mut steps = self.steps(inside.clone());
         let (rounds, worth) = (self.rounds(first), self.worth(first, program));
         // Look again after as many more rounds as it takes at this speed.
-        let more = rounds.saturating_mul(worth.saturating_sub(steps)) / steps.max(1);
-        self.set_counter(first, rounds.max(more).saturating_add(1));
+        let more =
+            |now: u64, wanted: u64| rounds.saturating_mul(wanted.saturating_sub(now)) / now.max(1);
+        self.set_counter(first, rounds.max(more(steps, worth)).saturating_add(1));
         if steps < worth {
             return None;
+        }
+        if !self.begun {
+            let (all, wanted) = (self.steps(0..self.loops.len()), program.patience.first);
+            if all < wanted.into() {
+                self.set_counter(first, more(all, wanted.into()).saturating_add(1));
+                return None;
+            }
         }
         let mut repeats = false;
         if self.may_repeat(first, steps) {
@@ -258,16 +245,20 @@ impl Draft {
         }
         let mut chosen = first;
         while let Some(outer) = self.loops[chosen].outer
-            && !self.counts[outer].linked
+            && self.counts[outer].linked.is_none()
         {
             let around = outer..self.loops[outer].next;
             steps += self.steps(around.start..inside.start) + self.steps(inside.end..around.end);
-            if steps < self.worth(outer, program) || self.may_repeat(outer, steps) {
+            if steps < self.worth(outer, program)
+                || self.rounds(outer) < program.patience.rounds.into()
+                || self.may_repeat(outer, steps)
+            {
                 break;
             }
             (chosen, inside) = (outer, around);
         }
-        self.counts[chosen].linked = true;
+        self.begun = true;
+        self.counts[chosen].linked = Some(self.runs(chosen));
         let Loop { start, end, .. } = self.loops[chosen];
         Some(Chosen {
             start,
@@ -302,8 +293,9 @@ impl Draft {
                     start: self.loops[index].start,
                     outer: outer.and_then(|outer| outer.checked_sub(first)),
                     rounds: self.rounds(index),
-                    runs: outer.map_or(1, |outer| self.rounds(outer)),
                     steps: self.rounds(index) * u64::from(self.loops[index].steps),
+                    counted: self.counts[index].linked.unwrap_or(self.runs(index)),
+                    runs: self.runs(index),
                 }
             })
             .collect();

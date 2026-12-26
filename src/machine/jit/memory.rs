@@ -3,6 +3,8 @@
 
 use std::ffi::{c_int, c_void};
 use std::ptr;
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::Ordering::{Acquire, Release};
 
 unsafe extern "C" {
     fn mmap(
@@ -21,6 +23,10 @@ const WRITE: c_int = 2;
 const RUN: c_int = 4;
 const PRIVATE: c_int = 2;
 
+/// The block of a program that has ended, for the next one. To give it back takes
+/// the system longer than many programs run, and most often it's the last one.
+static LEFT: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+
 /// One block that fills up from start to end.
 pub struct Memory {
     start: *mut u8,
@@ -32,6 +38,10 @@ impl Memory {
     const SIZE: usize = 32 << 20;
 
     pub fn new() -> Option<Self> {
+        let start = LEFT.swap(ptr::null_mut(), Acquire);
+        if !start.is_null() {
+            return Some(Self { start, used: 0 });
+        }
         // SAFETY: this asks for new memory and changes no other.
         let start = unsafe {
             mmap(
@@ -89,8 +99,12 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: nothing runs in it any more.
-        unsafe { munmap(self.start.cast(), Self::SIZE) };
+        // Nothing runs in it any more.
+        let other = LEFT.swap(self.start, Release);
+        if !other.is_null() {
+            // SAFETY: that was the only pointer to it.
+            unsafe { munmap(other.cast(), Self::SIZE) };
+        }
     }
 }
 

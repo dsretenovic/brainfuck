@@ -1,14 +1,14 @@
 //! Running: a tape of cells, a pointer, and the steps of a program.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::ptr;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{Relaxed, Release};
 
 use crate::program::nest::Nest;
 use crate::program::{Action, Program, Step, Transfer};
-use jit::Ran;
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 mod jit;
@@ -87,6 +87,12 @@ pub trait Output: Write {
     fn room(&self) -> &'static Room {
         static NONE: Room = Room::none();
         &NONE
+    }
+
+    /// The program hasn't ended soon, and it may stop printing for a while. So
+    /// what it prints can't wait for its end any more.
+    fn be_prompt(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -198,6 +204,7 @@ fn execute<C: Cell>(
                 return Ok(());
             }
         }
+        shared.io.be_prompt()?;
         if let Some(draft) = jit::Draft::new(&mut shared) {
             let learned = shared.learned;
             return with_jit(program, &mut tape, &mut io, learned, draft, place);
@@ -218,6 +225,7 @@ fn without_jit<C: Cell>(
     let mut learned = nest::Learned::default();
     let mut limit = program.patience.steps;
     if limit == 0 {
+        io.be_prompt()?;
         program.work_out();
     }
     loop {
@@ -240,6 +248,7 @@ fn without_jit<C: Cell>(
         if place.step >= program.steps.len() {
             return Ok(());
         }
+        shared.io.be_prompt()?;
         learned = shared.learned;
         if program.has_run(place.last) {
             limit = 0;
@@ -291,7 +300,7 @@ fn with_jit<C: Cell>(
         }
         let new = program.nests[nests.len()..].iter();
         nests.extend(new.map(|nest| nest::Routines::new(nest, Some(jit::exits(nest, program)))));
-        let routines = |seen: &jit::Seen| match program.steps[seen.start].action {
+        let routines = |seen: &nest::Seen| match program.steps[seen.start].action {
             Action::Nest(index) => Some(&nests[index as usize]),
             _ => None,
         };
@@ -310,6 +319,28 @@ fn with_jit<C: Cell>(
             draft.link::<C>(&program.nests[index as usize], &mut learned.jit);
         }
     }
+}
+
+/// A loop that's worth more than a draft.
+struct Chosen {
+    /// Its first and last step.
+    start: usize,
+    end: usize,
+    /// This loop and those in it, by number.
+    loops: Range<usize>,
+    /// Whether its rounds may repeat.
+    repeats: bool,
+}
+
+/// What a draft needs before it can go on.
+#[allow(dead_code, reason = "without a JIT, there are no drafts")]
+enum Ran {
+    /// The program has ended.
+    Done,
+    /// The next steps have to run without it.
+    Steps(Place),
+    /// A loop's counter is over.
+    Over(Place),
 }
 
 /// How many steps a loop takes with these cells, up to a limit.
@@ -335,7 +366,7 @@ fn experiment<C: Cell>(
     cache: LoopCache<C>,
 ) -> (Result<Place, Stop>, LoopCache<C>) {
     let (mut nothing, mut nowhere) = (io::empty(), io::sink());
-    let mut io = Io::new(Input::none(&mut nothing), &mut nowhere, Eof::Zero);
+    let mut io = Io::new(Input::new(&mut nothing), &mut nowhere, Eof::Zero);
     let mut shared = nest::Shared::new(program, &mut io, nest::Learned::default());
     shared.learned.cache = cache;
     let mut run = Run {
@@ -1006,6 +1037,11 @@ impl<'a> Io<'a> {
         self.output.write_all(&[byte]).map_err(Stop::Output)
     }
 
+    /// Sees to it that what's printed comes out soon from now on.
+    fn be_prompt(&mut self) -> Result<(), Stop> {
+        self.output.be_prompt().map_err(Stop::Output)
+    }
+
     fn read<C: Cell>(&mut self, cell: &mut C) -> Result<(), Stop> {
         match (self.input.next(self.output)?, self.eof) {
             (Some(byte), _) => *cell = C::from(byte),
@@ -1019,46 +1055,70 @@ impl<'a> Io<'a> {
 
 /// The program's input, one byte at a time.
 struct Input<'a> {
-    reader: BufReader<&'a mut dyn Read>,
+    reader: &'a mut dyn Read,
+    buffer: Vec<u8>,
+    waiting: Waiting,
     ended: bool,
 }
 
+/// The part of a buffer that's waiting to be read. Machine code takes bytes from
+/// it too.
+#[repr(C)]
+struct Waiting {
+    next: *const u8,
+    end: *const u8,
+}
+
 impl<'a> Input<'a> {
-    fn new(input: &'a mut dyn Read) -> Self {
+    /// How many bytes to ask for at once.
+    const SIZE: usize = 8192;
+
+    fn new(reader: &'a mut dyn Read) -> Self {
         Self {
-            reader: BufReader::new(input),
+            reader,
+            buffer: Vec::new(),
+            waiting: Waiting {
+                next: ptr::null(),
+                end: ptr::null(),
+            },
             ended: false,
         }
     }
 
-    /// Input for steps that don't read any.
-    fn none(input: &'a mut dyn Read) -> Self {
-        Self {
-            reader: BufReader::with_capacity(0, input),
-            ended: true,
+    /// The next byte, or nothing once the input has ended.
+    #[inline]
+    fn next(&mut self, output: &mut dyn Output) -> Result<Option<u8>, Stop> {
+        if self.waiting.next == self.waiting.end && !self.fill(output)? {
+            return Ok(None);
+        }
+        let next = self.waiting.next;
+        // SAFETY: at least one byte is waiting.
+        unsafe {
+            self.waiting.next = next.add(1);
+            Ok(Some(*next))
         }
     }
 
-    /// The next byte, or nothing once the input has ended. On a terminal the
-    /// end is only a key press, so it's remembered rather than asked for again.
-    fn next(&mut self, output: &mut dyn Output) -> Result<Option<u8>, Stop> {
+    /// Waits for more bytes, or says that the input has ended. On a terminal
+    /// that's only a key press, so it's remembered rather than asked for again.
+    fn fill(&mut self, output: &mut dyn Output) -> Result<bool, Stop> {
         if self.ended {
-            return Ok(None);
+            return Ok(false);
         }
-        if self.reader.buffer().is_empty() {
-            // Reading can wait for an answer to what the program just printed.
-            output.flush().map_err(Stop::Output)?;
-        }
-        let byte = loop {
-            match self.reader.fill_buf() {
-                Ok(bytes) => break bytes.first().copied(),
+        // Reading can wait for an answer to what the program just printed.
+        output.flush().map_err(Stop::Output)?;
+        self.buffer.resize(Self::SIZE, 0);
+        let count = loop {
+            match self.reader.read(&mut self.buffer) {
+                Ok(count) => break count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(Stop::Input(error)),
             }
         };
-        self.reader.consume(usize::from(byte.is_some()));
-        self.ended = byte.is_none();
-        Ok(byte)
+        let Range { start, end } = self.buffer[..count].as_ptr_range();
+        self.waiting = Waiting { next: start, end };
+        self.ended = count == 0;
+        Ok(!self.ended)
     }
 }
 

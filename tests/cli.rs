@@ -359,26 +359,31 @@ fn closed_input_and_output_are_empty_and_ignored() {
 /// A program can compute for hours after it has printed something. This one
 /// prints more lines than go out one by one, and then it never ends.
 #[test]
-fn lines_arrive_while_the_program_goes_on() {
-    let program = folder("lines_arrive_while_the_program_goes_on").join("program.bf");
+fn what_a_program_prints_arrives_while_it_goes_on() {
+    let program = folder("what_a_program_prints_arrives_while_it_goes_on").join("program.bf");
     let (feed, letter, lines) = ("+".repeat(10), "+".repeat(121), ">.<.".repeat(40));
-    fs::write(&program, format!("{feed}>{letter}<{lines}[]")).unwrap();
-    let mut child = command(&[program.to_str().unwrap()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let (sender, arrived) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut lines = [0; 80];
-        let read = stdout.read_exact(&mut lines);
-        sender.send(read.map(|()| lines))
-    });
-    let lines = arrived.recv_timeout(Duration::from_secs(20));
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert_eq!(lines.unwrap().unwrap()[..], *b"y\n".repeat(40));
+    // Whole lines, and only a part of one.
+    for (print, expected) in [(&*lines, "y\n".repeat(40)), (">.<", "y".into())] {
+        fs::write(&program, format!("{feed}>{letter}<{print}[]")).unwrap();
+        for option in ["--no-color", "--no-jit"] {
+            let mut child = command(&[option, program.to_str().unwrap()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let mut bytes = vec![0; expected.len()];
+            let (sender, arrived) = mpsc::channel();
+            std::thread::spawn(move || {
+                let read = stdout.read_exact(&mut bytes);
+                sender.send(read.map(|()| bytes))
+            });
+            let bytes = arrived.recv_timeout(Duration::from_secs(20));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(bytes.unwrap().unwrap(), expected.as_bytes(), "{option}");
+        }
+    }
 }
 
 /// More lines than go out one by one, and a last one without an end.

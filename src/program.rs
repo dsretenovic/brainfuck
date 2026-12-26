@@ -247,6 +247,13 @@ pub struct Patience {
     /// How many steps of that code a loop has to run for each one in it before
     /// it's compiled.
     pub worth: u32,
+    /// How many steps all loops have to run together before the first one is
+    /// compiled. The compiler has to be loaded for that, which takes longer than
+    /// to compile a small loop.
+    pub first: u32,
+    /// How often a loop has to have gone around to be compiled instead of one in
+    /// it. Its code only runs from its next round on.
+    pub rounds: u32,
 }
 
 impl Default for Patience {
@@ -257,6 +264,8 @@ impl Default for Patience {
             extra: 4096,
             draft: 1024,
             worth: 200,
+            first: 60_000,
+            rounds: 2,
         }
     }
 }
