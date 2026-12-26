@@ -48,12 +48,9 @@ pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize
         print: print::<C> as *const () as usize,
         read: read::<C> as *const () as usize,
     };
-    let way = |other: usize| {
-        if other == nest {
-            Way::Compile
-        } else {
-            all[other].way()
-        }
+    let way = |nest: usize, outer: Option<usize>| match outer {
+        Some(outer) => all[nest].way(&all[outer]),
+        None => Way::Compile,
     };
     let scale = size_of::<C>().trailing_zeros();
     let compiler = Compiler::new(shared.program, &way, functions, scale);
@@ -172,8 +169,8 @@ unsafe extern "C" fn leave<C: Cell>(shared: *mut Shared<C>, pointer: *mut C, exi
         let shared = &mut *shared;
         let (all, (cells, len)) = (&*shared.all, shared.tape);
         let (exit, nest) = shared.learned.jit.exits[exit as usize];
-        let mut at = place(pointer, cells);
-        let (mut back, mut step) = (exit.back, exit.step);
+        let mut at = place(pointer, cells) - exit.back as isize;
+        let mut step = exit.step;
         if let Some(search) = exit.search
             && at as usize >= len
         {
@@ -181,9 +178,10 @@ unsafe extern "C" fn leave<C: Cell>(shared: *mut Shared<C>, pointer: *mut C, exi
             at -= search.by as isize;
             let last = cells.offset(at);
             *last = (*last).plus(search.plus.wrapping_neg());
-            (back, step) = (search.back, search.step);
+            at -= search.back as isize;
+            step = search.step;
         }
-        shared.pointer = (at - back as isize) as usize;
+        shared.pointer = at as usize;
         shared.step = step as usize;
         if let Some(new) = exit.new {
             all[nest].found_new(&all[new as usize], all, shared);

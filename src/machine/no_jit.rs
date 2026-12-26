@@ -14,6 +14,7 @@ pub enum Way {
     Leave,
     Call,
     Compile,
+    Aside,
 }
 
 pub fn compile<C: Cell>(_: &mut Shared<C>, _: &[Routines<C>], _: usize) -> Option<usize> {

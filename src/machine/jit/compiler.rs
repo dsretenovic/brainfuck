@@ -24,6 +24,14 @@ pub enum Way {
     /// The engine has something better for it than compiled code.
     Call,
     Compile,
+    /// The same, but it rarely runs, so its code is out of the way of the rest.
+    Aside,
+}
+
+impl Way {
+    fn compiles(self) -> bool {
+        matches!(self, Self::Compile | Self::Aside)
+    }
 }
 
 /// The functions that compiled code calls.
@@ -191,6 +199,17 @@ struct Slide {
     spare: Register,
 }
 
+/// A long search.
+struct Far {
+    jump: Jump,
+    by: i32,
+    /// How far to move the pointer before and after it.
+    before: i32,
+    after: i32,
+    /// Where the code goes on.
+    back: usize,
+}
+
 /// Prints a byte when there's no room for it.
 struct Printing {
     jump: Jump,
@@ -199,9 +218,38 @@ struct Printing {
     back: usize,
 }
 
+/// What the compiler knows at some point of the code.
+#[derive(Clone)]
+struct State {
+    cells: Vec<Cached>,
+    users: [u8; Register::COUNT],
+    facts: [Facts; Register::COUNT],
+    at: i32,
+    bounds: Bounds,
+    began: Option<Register>,
+    again: Option<(Register, Register)>,
+    shift: i32,
+}
+
+/// A loop that rarely runs.
+struct Aside {
+    /// Taken if it has to run after all.
+    jump: Jump,
+    item: Item,
+    /// What follows it.
+    rest: Vec<(Kind, Item)>,
+    before: State,
+    /// How everything has to be where the code goes on.
+    after: State,
+    back: usize,
+}
+
+/// Says how to run a loop, and gets the loop around it if that's compiled too.
+type Choice<'a> = &'a dyn Fn(usize, Option<usize>) -> Way;
+
 pub struct Compiler<'a> {
     program: &'a Program<'a>,
-    way: &'a dyn Fn(usize) -> Way,
+    way: Choice<'a>,
     functions: Functions,
     code: Assembler,
     /// All bits of a cell.
@@ -222,10 +270,13 @@ pub struct Compiler<'a> {
     /// The same for the first way of a loop's round, and from where the next
     /// round can go on if it takes the same way.
     again: Option<(Register, Register)>,
+    /// How far the round of the innermost loop that wanders moves the pointer
+    /// after its last item.
+    shift: i32,
     time: u32,
+    asides: Vec<Aside>,
     leaving: Vec<Leaving>,
-    /// Long searches: a jump there, the stride and where the code goes on.
-    far: Vec<(Jump, i32, usize)>,
+    far: Vec<Far>,
     /// Jumps to the end from where another function has already left.
     left: Vec<Jump>,
     printing: Vec<Printing>,
@@ -234,12 +285,7 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(
-        program: &'a Program,
-        way: &'a dyn Fn(usize) -> Way,
-        functions: Functions,
-        scale: u32,
-    ) -> Self {
+    pub fn new(program: &'a Program, way: Choice<'a>, functions: Functions, scale: u32) -> Self {
         Self {
             program,
             way,
@@ -254,7 +300,9 @@ impl<'a> Compiler<'a> {
             bounds: (0, 0),
             began: None,
             again: None,
+            shift: 0,
             time: 0,
+            asides: Vec::new(),
             leaving: Vec::new(),
             far: Vec::new(),
             left: Vec::new(),
@@ -266,7 +314,7 @@ impl<'a> Compiler<'a> {
     /// Compiles a loop that starts at a cell that isn't 0. The numbers of its
     /// exits begin with the one given.
     pub fn compile(mut self, nest: usize, exits: usize) -> Option<(Assembler, Vec<Exit>)> {
-        let info = self.inspect(nest);
+        let info = self.look_into(nest, None);
         self.code.enter();
         if let Some(uses) = info.stays() {
             self.check(uses.bounds, Exit::at(info.window.step));
@@ -280,13 +328,18 @@ impl<'a> Compiler<'a> {
         (!self.code.failed).then_some((self.code, exits))
     }
 
-    /// Writes the code that rarely runs: long searches and exits.
+    /// Writes the code that rarely runs: some loops, long searches and exits.
     fn finish(&mut self, first: usize) -> Vec<Exit> {
-        for (jump, by, back) in std::mem::take(&mut self.far) {
-            self.code.land(jump);
-            self.code.call_to_travel(self.functions.far, by);
+        while let Some(aside) = self.asides.pop() {
+            self.run_aside(aside);
+        }
+        for far in std::mem::take(&mut self.far) {
+            self.code.land(far.jump);
+            self.code.travel(far.before);
+            self.code.call_to_travel(self.functions.far, far.by);
+            self.code.travel(far.after);
             let jump = self.code.jump();
-            self.code.land_at(jump, back);
+            self.code.land_at(jump, far.back);
         }
         for Printing { jump, value, back } in std::mem::take(&mut self.printing) {
             self.code.land(jump);
@@ -340,13 +393,18 @@ impl<'a> Compiler<'a> {
 /// What a loop does, before any code is written.
 impl Compiler<'_> {
     fn inspect(&mut self, index: usize) -> Rc<Info> {
-        if let Some(info) = &self.infos[index] {
-            return Rc::clone(info);
+        match &self.infos[index] {
+            Some(info) => Rc::clone(info),
+            None => unreachable!("the loop around it comes first"),
         }
+    }
+
+    /// Finds out what a loop does, and the loops in it.
+    fn look_into(&mut self, index: usize, outer: Option<usize>) -> Rc<Info> {
         let nest = &self.program.nests[index];
         let mut info = Info {
             items: Vec::new(),
-            way: (self.way)(index),
+            way: (self.way)(index, outer),
             uses: None,
             total: 0,
             shift: nest.shift,
@@ -354,7 +412,7 @@ impl Compiler<'_> {
             start: nest.start as u32,
             size: 1,
         };
-        if info.way == Way::Compile {
+        if info.way.compiles() {
             let mut items = Vec::new();
             if nest.long {
                 let long = Long::of(self.program, nest).unwrap_or_else(|| {
@@ -380,7 +438,7 @@ impl Compiler<'_> {
                     info.items.push((kind, item));
                 }
                 if kind == Kind::Loop {
-                    info.size += self.inspect(item.index as usize).size;
+                    info.size += self.look_into(item.index as usize, Some(index)).size;
                 }
             }
             info.size += info.items.len();
@@ -388,7 +446,7 @@ impl Compiler<'_> {
                 (info.way, info.size) = (Way::Call, 1);
             }
         }
-        if info.way == Way::Compile {
+        if info.way.compiles() {
             let (mut uses, count, at) = self.survey(&info.items);
             if count == info.items.len() {
                 info.total = at + info.shift;
@@ -916,10 +974,14 @@ impl Compiler<'_> {
 impl Compiler<'_> {
     /// Moves the pointer's register.
     fn rebase(&mut self, by: i32) {
-        if by == 0 {
-            return;
+        if by != 0 {
+            self.code.travel(by);
+            self.moved(by);
         }
-        self.code.travel(by);
+    }
+
+    /// Notes that the pointer's register has moved.
+    fn moved(&mut self, by: i32) {
         self.at -= by;
         self.bounds.0 = self.bounds.0.saturating_sub(by);
         self.bounds.1 = self.bounds.1.saturating_sub(by);
@@ -948,6 +1010,12 @@ impl Compiler<'_> {
     fn reached(&mut self, (left, right): Bounds) {
         self.bounds.0 = self.bounds.0.min(left);
         self.bounds.1 = self.bounds.1.max(right);
+    }
+
+    /// Only keeps what's also true for another way that leads here.
+    fn meet(&mut self, (left, right): Bounds) {
+        self.bounds.0 = self.bounds.0.max(left);
+        self.bounds.1 = self.bounds.1.min(right);
     }
 
     /// Lets a jump lead to code that leaves.
@@ -982,9 +1050,43 @@ impl Compiler<'_> {
     /// Remembers where the pointer is, because a search will come back to it.
     fn mark(&mut self) {
         if let Some(place) = self.place() {
-            self.code.mark(place);
+            self.code.mark(place, self.at);
             self.began = Some(place);
         }
+    }
+
+    /// Leaves unless the cells that some items need are on the tape. The window
+    /// is that of the first ones, and the steps before them have run.
+    fn check_next(&mut self, items: &Items, window: Window, search: Option<Search>) {
+        let (left, right) = self.reach(items, window);
+        let exit = Exit {
+            back: -self.at,
+            search,
+            ..Exit::at(window.step)
+        };
+        self.check((self.at + left, self.at + right), exit);
+    }
+
+    /// Whether the cells that some items need are among these.
+    fn has_next(&mut self, cells: Bounds, items: &Items, window: Window) -> bool {
+        let (left, right) = self.reach(items, window);
+        cells.0 <= self.at + left && self.at + right <= cells.1
+    }
+
+    /// How far some items at the end of a round move the pointer, up to the next
+    /// one that wanders or else to the end.
+    fn ahead(&mut self, items: &Items) -> i32 {
+        let mut to = 0;
+        for &(kind, item) in items {
+            let wanders = self.wanders((kind, item));
+            if wanders || matches!(kind, Kind::Loop | Kind::Leave) {
+                to += item.to;
+            }
+            if wanders {
+                return to;
+            }
+        }
+        to + self.shift
     }
 
     /// Jumps if a cell is 0, or if it isn't. Nothing means that it never does.
@@ -1210,6 +1312,115 @@ impl Compiler<'_> {
             return self.stop(to, item.times as i32, info.start, Some(item.index));
         }
         self.at = to;
+        if info.way == Way::Aside && self.is_zero(to).is_none() {
+            return self.put_aside(item, &info, rest);
+        }
+        self.run(item, &info, rest);
+    }
+
+    /// Lets a loop that rarely runs do so out of the way of the others.
+    fn put_aside(&mut self, item: Item, info: &Info, rest: &Items) {
+        let to = self.at;
+        let changes = |at: i32| {
+            let uses = info.stays();
+            at != to && uses.is_none_or(|uses| uses.writes(at - to))
+        };
+        // Each cell that it may change has to be in a register that nothing else
+        // needs, or on the tape.
+        let mut i = 0;
+        while let Some(&Cached { at, value, .. }) = self.cells.get(i) {
+            if !changes(at) {
+                i += 1;
+                continue;
+            }
+            if let Held(register, _) = value
+                && self.users[register.index()] == 1
+            {
+                self.facts[register.index()].nonzero = false;
+                i += 1;
+            } else {
+                self.save(i);
+                self.drop(i);
+            }
+        }
+        let Some(jump) = self.test(to, false) else {
+            return;
+        };
+        let before = self.state();
+        let dirty = self.find(to).is_some_and(|i| self.cells[i].dirty);
+        self.note(to, Known(0), dirty);
+        self.check_next(rest, item.window, None);
+        self.asides.push(Aside {
+            jump,
+            item,
+            rest: rest.to_vec(),
+            before,
+            after: self.state(),
+            back: self.code.position(),
+        });
+    }
+
+    fn run_aside(&mut self, aside: Aside) {
+        let Aside {
+            jump,
+            item,
+            rest,
+            before,
+            after,
+            back,
+        } = aside;
+        self.code.land(jump);
+        self.set_state(before);
+        // Its cell isn't 0.
+        self.own(self.at);
+        if let Some(i) = self.find(self.at)
+            && let Held(register, _) = self.cells[i].value
+        {
+            self.facts[register.index()].nonzero = true;
+        }
+        let info = self.inspect(item.index as usize);
+        self.run(item, &info, &rest);
+        if let Some(place) = self.began.take() {
+            self.users[place.index()] -= 1;
+        }
+        self.rebase(self.at - after.at);
+        let exit = Exit {
+            back: -self.at,
+            ..Exit::at(item.window.step)
+        };
+        self.check(after.bounds, exit);
+        self.restore(&after.cells, &after.facts);
+        let jump = self.code.jump();
+        self.code.land_at(jump, back);
+    }
+
+    fn state(&self) -> State {
+        State {
+            cells: self.cells.clone(),
+            users: self.users,
+            facts: self.facts,
+            at: self.at,
+            bounds: self.bounds,
+            began: self.began,
+            again: self.again,
+            shift: self.shift,
+        }
+    }
+
+    fn set_state(&mut self, state: State) {
+        self.cells = state.cells;
+        self.users = state.users;
+        self.facts = state.facts;
+        self.at = state.at;
+        self.bounds = state.bounds;
+        self.began = state.began;
+        self.again = state.again;
+        self.shift = state.shift;
+    }
+
+    /// Runs a loop right here. The pointer is at its cell.
+    fn run(&mut self, item: Item, info: &Info, rest: &Items) {
+        let to = self.at;
         if let Some(uses) = info.stays() {
             return self.stay(&info.items, uses, to, true, false);
         }
@@ -1219,8 +1430,7 @@ impl Compiler<'_> {
             self.mark();
         }
         if self.is_zero(0) == Some(true) {
-            let cells = self.reach(rest, item.window);
-            return self.check(cells, Exit::at(item.window.step));
+            return self.check_next(rest, item.window, None);
         }
         let skip = self.test(0, true);
         let before = self.bounds;
@@ -1232,7 +1442,7 @@ impl Compiler<'_> {
             self.left.push(jump);
             self.bounds = (0, 0);
         } else {
-            self.wander(&info);
+            self.wander(info);
         }
         self.join(skip, before, item, rest, None);
     }
@@ -1248,23 +1458,15 @@ impl Compiler<'_> {
         search: Option<Search>,
     ) {
         self.forget();
-        let cells = self.reach(rest, item.window);
-        let exit = Exit {
-            search,
-            ..Exit::at(item.window.step)
-        };
-        let known = before.0 <= cells.0 && cells.1 <= before.1;
-        if known {
-            self.check(cells, exit);
+        if self.has_next(before, rest, item.window) {
+            self.check_next(rest, item.window, search);
         }
         if let Some(skip) = skip {
             self.code.land(skip);
-            // Only what's true either way.
-            self.bounds.0 = self.bounds.0.max(before.0);
-            self.bounds.1 = self.bounds.1.min(before.1);
+            self.meet(before);
         }
-        self.check(cells, exit);
-        self.note(0, Known(0), false);
+        self.check_next(rest, item.window, search);
+        self.note(self.at, Known(0), false);
     }
 
     /// Runs items that only change cells at known distances, unless the cell at
@@ -1429,9 +1631,10 @@ impl Compiler<'_> {
                 self.users[began.index()] = 0;
             }
         }
-        let outer = std::mem::replace(&mut self.again, again);
+        let outer = (self.again, self.shift);
+        (self.again, self.shift) = (again, info.shift);
         self.rounds(info);
-        self.again = outer;
+        (self.again, self.shift) = outer;
         if let Some((began, ended)) = again {
             self.users[began.index()] = 0;
             self.users[ended.index()] = 0;
@@ -1523,12 +1726,12 @@ impl Compiler<'_> {
         let by = item.from;
         let plus = if kind == Kind::SeekAdd { item.plus } else { 0 };
         self.flush();
-        self.rebase(self.at + item.to);
-        self.at = 0;
+        self.at += item.to;
         if let Some(place) = self.began.take() {
             self.users[place.index()] -= 1;
             if kind == Kind::Return {
                 // None of the cells up to there is 0.
+                self.rebase(self.at);
                 self.forget();
                 self.code.go_beyond(place, by < 0);
                 self.lose(by);
@@ -1536,6 +1739,7 @@ impl Compiler<'_> {
         }
         let again = self.again.filter(|_| kind == Kind::Resume);
         if let Some((began, ended)) = again {
+            self.rebase(self.at);
             self.forget();
             self.code.go_on(began, ended);
             self.lose(by);
@@ -1544,22 +1748,34 @@ impl Compiler<'_> {
         } else if goes_back(rest) {
             self.mark();
         }
-        if self.is_zero(0) == Some(true) {
-            let cells = self.reach(rest, item.window);
-            return self.check(cells, Exit::at(item.window.step));
+        if self.is_zero(self.at) == Some(true) {
+            return self.check_next(rest, item.window, None);
         }
-        if kind == Kind::Slide && self.slide(item, rest) {
-            return;
+        if kind == Kind::Slide {
+            self.rebase(self.at);
+            if self.slide(item, rest) {
+                return;
+            }
         }
-        let skip = self.test(0, true);
-        let before = self.bounds;
+        let skip = self.test(self.at, true);
         if plus != 0 {
-            self.add(0, plus);
+            self.add(self.at, plus);
             self.flush();
         }
         self.forget();
-        self.search(by, plus);
+        // The pointer moves once, and right to where it's needed next.
+        let ahead = self.ahead(rest);
+        let (start, to) = (self.at, self.at + ahead);
+        self.moved(to);
+        let before = self.bounds;
+        // If the first cell is the one, the pointer may have to move as well.
+        let mut skip = skip;
+        let first = skip.take_if(|_| to != 0);
+        self.search(by, plus, (start, ahead), first);
         self.lose(by);
+        if first.is_some() {
+            self.meet(before);
+        }
         let search = Search {
             by,
             plus,
@@ -1568,8 +1784,8 @@ impl Compiler<'_> {
         };
         self.join(skip, before, item, rest, Some(search));
         if let Some((began, ended)) = again {
-            self.code
-                .go_back(ended, began, item.plus as i32 * by, by < 0);
+            let cells = ahead + item.plus as i32 * by;
+            self.code.go_back(ended, began, cells, by < 0);
         }
     }
 
@@ -1607,7 +1823,7 @@ impl Compiler<'_> {
         let start = self.register(&[]);
         let held = self.register(&[start]);
         let spare = self.register(&[start, held]);
-        self.code.mark(start);
+        self.code.mark(start, 0);
         self.code.set(held, 0);
         let top = self.code.position();
         let (mut odd, mut even) = (Vec::new(), Vec::new());
@@ -1693,29 +1909,52 @@ impl Compiler<'_> {
         self.code.land(done);
     }
 
-    /// Goes on with a search after its first cell.
-    fn search(&mut self, by: i32, plus: u32) {
+    /// Goes on with a search after its first cell, which is at `start`. It ends
+    /// with the pointer some cells ahead of the one that was found. The jump is
+    /// taken if that's the first one.
+    fn search(&mut self, by: i32, plus: u32, (start, ahead): (i32, i32), first: Option<Jump>) {
         let near = by.unsigned_abs() as usize <= MARGIN;
-        let mut found = Vec::new();
-        if plus == 0 {
-            if near {
-                found.extend((0..NEAR).map(|_| self.code.step(by)));
+        let (steps, top) = (if near { NEAR } else { 0 }, self.code.position());
+        let far = start + steps as i32 * by;
+        let mut found: Vec<_> = first.map(|jump| (jump, start)).into_iter().collect();
+        for at in (1..=steps as i32).map(|step| start + step * by) {
+            found.push((self.code.look(at), at));
+            if plus != 0 {
+                self.code.change(plus, at);
             }
-            let jump = self.code.jump();
-            self.far.push((jump, by, self.code.position()));
-        } else if near {
-            let start = self.code.position();
-            for _ in 0..NEAR {
-                found.push(self.code.step(by));
-                self.code.change(plus);
-            }
-            let jump = self.code.jump();
-            self.code.land_at(jump, start);
-        } else {
-            self.code.failed = true;
         }
-        for jump in found {
+        if plus == 0 {
+            let jump = self.code.jump();
+            self.far.push(Far {
+                jump,
+                by,
+                before: far,
+                after: ahead,
+                back: 0,
+            });
+        } else {
+            self.code.failed |= !near;
+            self.code.travel(far - start);
+            let jump = self.code.jump();
+            self.code.land_at(jump, top);
+        }
+        // The shortest ways are the most common ones, so they need the fewest
+        // jumps.
+        let mut done = Vec::new();
+        while let Some((jump, at)) = found.pop() {
             self.code.land(jump);
+            self.code.travel(at + ahead);
+            if !found.is_empty() {
+                done.push(self.code.jump());
+            }
+        }
+        for jump in done {
+            self.code.land(jump);
+        }
+        if plus == 0
+            && let Some(far) = self.far.last_mut()
+        {
+            far.back = self.code.position();
         }
     }
 }

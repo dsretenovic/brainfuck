@@ -378,10 +378,17 @@ impl Assembler {
         Jump(self.position() - 1)
     }
 
-    /// Adds to the cell that [`Assembler::step`] has just looked at.
-    pub fn change(&mut self, plus: u32) {
+    /// Looks at a cell. The jump is taken if it's 0.
+    pub fn look(&mut self, at: i32) -> Jump {
+        self.access(0x3940_0000, 0x3840_0000, A, at);
+        self.emit(0x3400_0000 | A);
+        Jump(self.position() - 1)
+    }
+
+    /// Adds to the cell that [`Assembler::look`] has just looked at.
+    pub fn change(&mut self, plus: u32, at: i32) {
         self.sum(A, A, plus);
-        self.access(0x3900_0000, 0x3800_0000, A, 0);
+        self.access(0x3900_0000, 0x3800_0000, A, at);
     }
 
     /// Jumps if a cell at one of these distances isn't on the tape, or the other
@@ -421,9 +428,9 @@ impl Assembler {
         Some(self.conditional(if outside { condition } else { condition ^ 1 }))
     }
 
-    /// Remembers where the pointer is.
-    pub fn mark(&mut self, to: Register) {
-        self.with(0xaa00_03e0, to.0.into(), 0, POINTER);
+    /// Remembers the place that's this far from the pointer.
+    pub fn mark(&mut self, to: Register, at: i32) {
+        self.move_by(to.0.into(), POINTER, self.bytes(at));
     }
 
     /// Moves the pointer to a place where it was before.

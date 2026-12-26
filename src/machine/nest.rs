@@ -77,8 +77,11 @@ pub(super) struct Routines<C> {
     table: OnceCell<Box<Table>>,
     /// How many rounds the steps still have to watch it, if it may repeat itself.
     pub trials: Changing<u32>,
-    /// How many more rounds to wait before it's compiled. Nothing without a JIT.
+    /// How often it still has to go around before it's compiled. Nothing without
+    /// a JIT.
     rounds: Option<Changing<u32>>,
+    /// How many rounds it did before that.
+    seen: Changing<u32>,
     /// Its machine code.
     code: Changing<usize>,
     /// How often that code has left because of a loop that was new, and how often
@@ -178,6 +181,7 @@ impl<C: Cell> Routines<C> {
             table: OnceCell::new(),
             trials: Changing::new(trials),
             rounds: rounds.map(Changing::new),
+            seen: Changing::new(0),
             code: Changing::new(0),
             new: Changing::new(0),
             limit: Changing::new(rounds.map_or(0, |rounds| 1.max(rounds / 32))),
@@ -186,11 +190,12 @@ impl<C: Cell> Routines<C> {
         }
     }
 
-    /// How another loop's machine code should run this one.
-    pub fn way(&self) -> Way {
+    /// How the machine code of the loop around this one should run it.
+    pub fn way(&self, outer: &Self) -> Way {
         match self.state.get() {
             State::New => Way::Leave,
             State::Better => Way::Call,
+            _ if self.seen.get() <= outer.seen.get() / RARE => Way::Aside,
             State::Trying | State::Plain => Way::Compile,
         }
     }
@@ -222,8 +227,11 @@ impl<C: Cell> Routines<C> {
     #[inline]
     pub fn starts(&self) -> bool {
         let steps = self.trials.get() > 0;
-        if steps && self.state.get() == State::New {
-            self.state.set(State::Plain);
+        if steps {
+            self.saw_round();
+            if self.state.get() == State::New {
+                self.state.set(State::Plain);
+            }
         }
         !steps
     }
@@ -235,12 +243,18 @@ impl<C: Cell> Routines<C> {
             && let Some(rounds) = &self.rounds
             && rounds.get() > 0
         {
+            self.saw_round();
             rounds.set(rounds.get() - 1);
             if rounds.get() == 0 {
                 self.compile(all, shared);
             }
         }
         self.trials.get() == 0
+    }
+
+    #[inline]
+    fn saw_round(&self) {
+        self.seen.set(self.seen.get().saturating_add(1));
     }
 
     /// Notes that the loop's machine code has left because of one that it was
@@ -355,6 +369,8 @@ impl<C: Cell> Routines<C> {
 /// look again.
 const TRIALS: u32 = 16;
 const REVIEW: u32 = 1024;
+/// A loop with this many times fewer rounds than the one around it is rare.
+const RARE: u32 = 8;
 /// How many steps or rounds a run has to take on average to be worth it.
 const REMEMBER: u32 = 16;
 const LOOK_UP: u32 = 2;
@@ -1191,6 +1207,9 @@ unsafe fn one_by_one<C: Cell, const COUNTED: bool>(
             }
         }
         loop {
+            if COUNTED {
+                all.get_unchecked(nest.id).saw_round();
+            }
             if !r.round(|i| nest.kinds[i]) {
                 return LEFT;
             }
