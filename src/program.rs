@@ -37,6 +37,9 @@ pub enum Action {
     Scan { end: u32, change: u32 },
     /// Find a zero, change it, then search in the opposite direction.
     ReturnScan { turn: u32, change: u32 },
+    /// `[` of a loop like `[-<+]`. Each round takes back from a cell what the
+    /// next one adds to it, so the loop looks for a cell that holds just that.
+    Hunt { end: u32, plus: u32 },
     /// A transfer to just one cell, such as `[->+<]`.
     Move { end: u32, to: i32 },
     /// A transfer that adds the source to two different cells.
@@ -224,7 +227,7 @@ pub(crate) const LOCAL_CELLS: usize = 8;
 /// How long to wait before working out loops.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Patience {
-    /// How many steps to run before looking where the program is.
+    /// How many steps to run, about, before looking where the program is.
     pub steps: u32,
     /// How many steps to run for each one there is to work out. It takes about
     /// as long to work a step out as to run it this many times.
@@ -239,7 +242,7 @@ impl Default for Patience {
         Self {
             steps: 1024,
             times: 32,
-            extra: 512,
+            extra: 256,
         }
     }
 }
@@ -449,7 +452,22 @@ impl<'a> Program<'a> {
             });
             return;
         }
-        self.steps[start].action = Action::Open(index(end));
+        self.steps[start].action = match self.steps[start + 1..end] {
+            [
+                Step {
+                    by: 0,
+                    action: Action::Add(plus),
+                },
+                Step {
+                    action: Action::Add(minus),
+                    ..
+                },
+            ] if stride == 0 && plus.wrapping_add(minus) == 0 => Action::Hunt {
+                end: index(end),
+                plus,
+            },
+            _ => Action::Open(index(end)),
+        };
         if let Action::Add(amount) = self.steps[end - 1].action
             && let Ok(shift) = i16::try_from(stride)
         {
@@ -523,8 +541,8 @@ impl<'a> Program<'a> {
         });
     }
 
-    /// Notes that the program ran as many steps as [`Patience`] says and is at
-    /// this one now. Then it may be worth it to work out the loops around it,
+    /// Notes that the program ran as many steps as [`Patience`] says, and this
+    /// one was the last. Then it may be worth it to work out the loops around it,
     /// or even everything. Returns whether nothing is left to work out.
     pub(crate) fn has_run(&mut self, step: usize) -> bool {
         let Patience {
@@ -542,11 +560,11 @@ impl<'a> Program<'a> {
             .regions
             .partition_point(|region| region.start <= step)
             .checked_sub(1)
+            && step <= self.regions[last].end
         {
             let region = &mut self.regions[last];
             region.ran += u64::from(steps);
-            let length = region.end - region.start;
-            if step <= region.end && !region.worked_out && worth(region.ran, length) {
+            if !region.worked_out && worth(region.ran, region.end - region.start) {
                 self.work_out_region(last);
             }
         }
@@ -668,7 +686,7 @@ impl<'a> Program<'a> {
                     | Action::Split { end, .. }
                     | Action::Scan { end, .. }
                     | Action::ReturnScan { turn: end, .. } => end as usize,
-                    Action::Open(_) => {
+                    Action::Open(_) | Action::Hunt { .. } => {
                         let Some(index) = starts.get(end) else { break };
                         if nests[index].leaves {
                             inside.push(end + 1..nests[index].end);
@@ -803,6 +821,10 @@ mod tests {
         assert!(matches!(step("[->+<]", 0), Move { .. }));
         assert!(matches!(step("[->+>+<<]", 0), Split { .. }));
         assert!(matches!(step("[->++<]", 0), Transfer(_)));
+        let parsed = |source: &str| Program::parse(source.as_bytes()).unwrap().steps[0].action;
+        assert!(matches!(parsed("[--<<++]"), Hunt { end: 3, .. }));
+        assert!(matches!(parsed("[--<<+]"), Open(3)));
+        assert!(matches!(parsed("[--<<++>]"), Open(3)));
         // Four steps make a block, unless something has to happen in between.
         assert!(matches!(step(">+>-[-]>[->+<]", 0), Block(0)));
         assert!(matches!(step(">+>-.>[->+<]", 0), Add(1)));

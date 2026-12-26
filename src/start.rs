@@ -1,17 +1,24 @@
 //! A faster start on Macs with Apple silicon.
 //!
 //! macOS looks up every system function a program links to before it starts,
-//! and each takes about 2 microseconds. Rust's standard library and the updater
-//! link to about 90 that running a Brainfuck program never calls. Those get a
-//! stand-in here, which looks the real one up the first time it's called.
+//! and each takes about 2 microseconds. Turbofuck links to about 110 of them,
+//! and running a Brainfuck program calls about 8. So each gets a stand-in
+//! here, which looks the real one up the first time it's called. That takes
+//! only half as long.
+//!
+//! Memory comes from a block that's part of turbofuck. Most programs need no
+//! more than that, so the system's functions for it aren't looked up either.
 //!
 //! The standard library's own preparations are skipped too. Running a program
 //! needs only one of them: writing to a closed pipe has to be an error instead
 //! of the end of the process.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::arch::global_asm;
+use std::cell::UnsafeCell;
 use std::ffi::{OsString, c_char, c_int};
 use std::os::unix::ffi::OsStringExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 unsafe extern "C" {
     safe fn signal(signal: c_int, handler: usize) -> usize;
@@ -26,16 +33,101 @@ extern "C" fn main(count: c_int, arguments: *const *const c_char) -> c_int {
     signal(SIGPIPE, SIG_IGN);
     let count = usize::try_from(count).unwrap_or(0);
     let arguments = (1..count).map(|index| {
+        let mut argument = Vec::new();
         // SAFETY: the system passes `count` pointers to text that ends in a 0
         // and stays there until the process ends.
-        let bytes = unsafe {
-            let argument = (*arguments.add(index)).cast::<u8>();
-            let length = (0..).take_while(|&at| *argument.add(at) != 0).count();
-            std::slice::from_raw_parts(argument, length)
-        };
-        OsString::from_vec(bytes.to_vec())
+        unsafe {
+            let mut next = (*arguments.add(index)).cast::<u8>();
+            // Looking for the end first would need one more system function.
+            while *next != 0 {
+                argument.push(*next);
+                next = next.add(1);
+            }
+        }
+        OsString::from_vec(argument)
     });
     crate::start(arguments.collect()).into()
+}
+
+/// Hands out one block of memory from start to end. Nothing is used twice, and
+/// what doesn't fit any more comes from the system.
+#[repr(C)]
+struct Memory {
+    used: AtomicUsize,
+    block: UnsafeCell<[u8; Memory::SIZE]>,
+}
+
+#[global_allocator]
+static MEMORY: Memory = Memory {
+    used: AtomicUsize::new(0),
+    block: UnsafeCell::new([0; Memory::SIZE]),
+};
+
+// SAFETY: `used` only grows, so no two threads get the same part of the block.
+unsafe impl Sync for Memory {}
+
+impl Memory {
+    /// The default tape fits, and so does everything else most programs need.
+    /// With twice as much, turbofuck starts later.
+    const SIZE: usize = 12 << 20;
+
+    /// A part of the block that nobody has used, so it's still full of zeros.
+    fn take(&self, layout: Layout) -> Option<*mut u8> {
+        // Aligning it can move its start by almost as much as its alignment.
+        let size = layout.size() + layout.align() - 1;
+        let fits = |used| size <= Self::SIZE.saturating_sub(used);
+        if !fits(self.used.load(Ordering::Relaxed)) {
+            return None;
+        }
+        // Another thread may have been faster.
+        let used = self.used.fetch_add(size, Ordering::Relaxed);
+        // SAFETY: the part ends inside of the block.
+        fits(used).then(|| unsafe {
+            let part = self.block.get().cast::<u8>().add(used);
+            part.add(part.align_offset(layout.align()))
+        })
+    }
+
+    fn holds(&self, part: *mut u8) -> bool {
+        let start = self.block.get().addr();
+        (start..start + Self::SIZE).contains(&part.addr())
+    }
+}
+
+// SAFETY: a part of the block is as large and as aligned as it has to be, and
+// nobody else gets it. The system answers for the rest.
+unsafe impl GlobalAlloc for Memory {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.take(layout)
+            .unwrap_or_else(|| unsafe { System.alloc(layout) })
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        self.take(layout)
+            .unwrap_or_else(|| unsafe { System.alloc_zeroed(layout) })
+    }
+
+    unsafe fn dealloc(&self, part: *mut u8, layout: Layout) {
+        if !self.holds(part) {
+            unsafe { System.dealloc(part, layout) }
+        }
+    }
+
+    unsafe fn realloc(&self, part: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        unsafe {
+            if !self.holds(part) {
+                return System.realloc(part, layout, size);
+            }
+            if size <= layout.size() {
+                return part;
+            }
+            let larger = self.alloc(Layout::from_size_align_unchecked(size, layout.align()));
+            if !larger.is_null() {
+                larger.copy_from_nonoverlapping(part, layout.size());
+            }
+            larger
+        }
+    }
 }
 
 /// Defines stand-ins for system functions.
@@ -74,25 +166,26 @@ look_up_when_called! {
     "_Unwind_GetRegionStart" "_Unwind_GetTextRelBase" "_Unwind_RaiseException"
     "_Unwind_Resume" "_Unwind_SetGR" "_Unwind_SetIP" "__error"
     "_dyld_get_image_header" "_dyld_get_image_name" "_dyld_get_image_vmaddr_slide"
-    "_dyld_image_count" "_exit" "_tlv_atexit" "abort" "chdir" "chroot"
-    "clock_gettime" "close" "closedir" "dirfd" "dispatch_release"
+    "_dyld_image_count" "_exit" "_tlv_atexit" "abort" "bzero" "calloc" "chdir"
+    "chroot" "clock_gettime" "close" "closedir" "dirfd" "dispatch_release"
     "dispatch_semaphore_create" "dispatch_semaphore_signal"
     "dispatch_semaphore_wait" "dispatch_time" "dup" "dup2" "execvp" "fcntl" "fork"
-    "fstat" "getcwd" "getenv" "ioctl" "mmap" "mprotect" "munmap" "nanosleep"
-    "opendir" "pause" "pipe" "poll" "posix_memalign"
-    "posix_spawn_file_actions_adddup2" "posix_spawn_file_actions_destroy"
-    "posix_spawn_file_actions_init" "posix_spawnattr_destroy" "posix_spawnattr_init"
-    "posix_spawnattr_setflags" "posix_spawnattr_setpgroup"
-    "posix_spawnattr_setsigdefault" "posix_spawnp" "pthread_attr_destroy"
-    "pthread_attr_init" "pthread_attr_setstacksize" "pthread_create"
-    "pthread_detach" "pthread_get_stackaddr_np" "pthread_get_stacksize_np"
-    "pthread_mutex_destroy" "pthread_mutex_init" "pthread_mutex_lock"
-    "pthread_mutex_trylock" "pthread_mutex_unlock" "pthread_mutexattr_destroy"
-    "pthread_mutexattr_init" "pthread_mutexattr_settype" "pthread_self"
-    "pthread_setname_np" "pthread_threadid_np" "readdir" "readv"
-    "realpath$DARWIN_EXTSN" "sched_yield" "setgid" "setgroups" "setpgid" "setsid"
-    "setuid" "sigaction" "sigaddset" "sigaltstack" "sigemptyset" "strerror_r"
-    "strlen" "sysconf" "waitpid" "writev"
+    "free" "fstat" "getcwd" "getenv" "ioctl" "isatty" "malloc" "memcmp" "memcpy"
+    "memmove" "mmap" "mprotect" "munmap" "nanosleep" "open" "opendir" "pause" "pipe"
+    "poll" "posix_memalign" "posix_spawn_file_actions_adddup2"
+    "posix_spawn_file_actions_destroy" "posix_spawn_file_actions_init"
+    "posix_spawnattr_destroy" "posix_spawnattr_init" "posix_spawnattr_setflags"
+    "posix_spawnattr_setpgroup" "posix_spawnattr_setsigdefault" "posix_spawnp"
+    "pthread_attr_destroy" "pthread_attr_init" "pthread_attr_setstacksize"
+    "pthread_create" "pthread_detach" "pthread_get_stackaddr_np"
+    "pthread_get_stacksize_np" "pthread_mutex_destroy" "pthread_mutex_init"
+    "pthread_mutex_lock" "pthread_mutex_trylock" "pthread_mutex_unlock"
+    "pthread_mutexattr_destroy" "pthread_mutexattr_init" "pthread_mutexattr_settype"
+    "pthread_self" "pthread_setname_np" "pthread_threadid_np" "read" "readdir"
+    "readv" "realloc" "realpath$DARWIN_EXTSN" "sched_yield" "setgid" "setgroups"
+    "setitimer" "setpgid" "setsid" "setuid" "sigaction" "sigaddset" "sigaltstack"
+    "sigemptyset" "signal" "strerror_r" "strlen" "sysconf" "waitpid" "write"
+    "writev"
 }
 
 // `find` gets the function's name in x16 and its slot in x17. It keeps every

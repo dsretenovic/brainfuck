@@ -2,7 +2,6 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
 
 use crate::program::nest::Nest;
 use crate::program::{Action, Program, Step, Transfer};
@@ -99,7 +98,6 @@ fn execute<C: Cell>(
     if limit == 0 {
         program.work_out();
     }
-    let mut output = Early::new(output);
     loop {
         let new = program.nests[nests.len()..].iter();
         nests.extend(new.map(nest::Routines::new));
@@ -108,13 +106,7 @@ fn execute<C: Cell>(
             program,
             eof: settings.eof,
             input: &mut input,
-            // Without routines no step takes long.
-            output: if nests.is_empty() && limit > 0 {
-                &mut output
-            } else {
-                output.pass_on().map_err(Stop::Output)?;
-                &mut *output.output
-            },
+            output,
             tape: &mut tape,
             nests: &nests,
             shared: &mut shared,
@@ -127,68 +119,14 @@ fn execute<C: Cell>(
             left: limit,
             ..place
         });
-        let goes_on = matches!(ran, Ok(Place { left: 0, .. }));
-        if !goes_on || output.is_due() {
-            output.pass_on().map_err(Stop::Output)?;
-        }
         place = ran?;
-        if !goes_on {
+        if place.step >= program.steps.len() {
             return Ok(());
         }
         memory = shared.memory;
-        if program.has_run(place.step) {
+        if program.has_run(place.last) {
             limit = 0;
         }
-    }
-}
-
-/// Collects what a program prints at first. Many programs end so soon that
-/// passing on each line would take longer than everything else they do.
-struct Early<'a> {
-    bytes: Vec<u8>,
-    /// When some of them were first seen waiting.
-    since: Option<Instant>,
-    output: &'a mut dyn Write,
-}
-
-impl<'a> Early<'a> {
-    /// Nobody notices that output comes this much later.
-    const LONGEST: Duration = Duration::from_millis(2);
-
-    fn new(output: &'a mut dyn Write) -> Self {
-        Self {
-            bytes: Vec::new(),
-            since: None,
-            output,
-        }
-    }
-
-    /// Whether the output has waited long enough.
-    fn is_due(&mut self) -> bool {
-        !self.bytes.is_empty()
-            && self.since.get_or_insert_with(Instant::now).elapsed() >= Self::LONGEST
-    }
-
-    fn pass_on(&mut self) -> io::Result<()> {
-        self.since = None;
-        if self.bytes.is_empty() {
-            return Ok(());
-        }
-        let written = self.output.write_all(&self.bytes);
-        self.bytes.clear();
-        written
-    }
-}
-
-impl Write for Early<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.pass_on()?;
-        self.output.flush()
     }
 }
 
@@ -201,6 +139,7 @@ fn steps_taken<C: Cell>(program: &Program, nest: &Nest, cells: &[C], pointer: us
         step: nest.start + 1,
         left: LIMIT,
         until: nest.end + 1,
+        last: 0,
     };
     let taken = experiment(program, cells, place, &mut LoopCache::default());
     taken.map_or(LIMIT, |place| LIMIT - place.left)
@@ -239,6 +178,8 @@ struct Place {
     left: u32,
     /// The step to stop at.
     until: usize,
+    /// The step that took the last of `left`.
+    last: usize,
 }
 
 impl Default for Place {
@@ -248,6 +189,7 @@ impl Default for Place {
             step: 0,
             left: u32::MAX,
             until: usize::MAX,
+            last: 0,
         }
     }
 }
@@ -297,16 +239,38 @@ impl<C: Cell> Run<'_, '_, '_, C> {
             Edge::Right(moves) => Stop::AfterTape(program.offset(step, moves)),
         };
         let mut step = program.steps.get(next);
-        // Goes on after a routine that couldn't do all of its work. The next
-        // step has to come before a pause, because it can be one that starts
-        // outside of the tape and only ends on it.
+        // Where the steps it can take would end if there were no jumps. Each jump
+        // moves that along, so all other steps get by without counting. A jump is
+        // also where it stops then.
+        let mut goal = next as isize + place.left as isize;
+        macro_rules! jump {
+            ($to:expr) => {{
+                let to: usize = $to;
+                if MODE == SOME {
+                    let after = (next + 1) as isize;
+                    if goal <= after {
+                        place.last = (goal - 1) as usize;
+                        next = to;
+                        break;
+                    }
+                    goal += to as isize - after;
+                }
+                next = to;
+                step = program.steps.get(next);
+                continue;
+            }};
+        }
+        // Goes on after a routine that couldn't do all of its work. This doesn't
+        // stop before the next step, because that can be one that starts outside
+        // of the tape and only ends on it.
         macro_rules! take_over {
             () => {{
-                (pointer, next) = (shared.pointer, shared.step);
-                step = program.original(next);
+                pointer = shared.pointer;
                 if MODE == SOME {
-                    place.left = place.left.max(1);
+                    goal += shared.step as isize - (next + 1) as isize;
                 }
+                next = shared.step;
+                step = program.original(next);
                 continue;
             }};
         }
@@ -319,26 +283,23 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                     take_over!();
                 }
                 pointer = at;
-                next = program.after[index];
+                jump!(program.after[index]);
             }};
         }
         macro_rules! another_round {
             ($index:expr) => {{
                 let index: usize = $index;
                 if MODE == RECORD {
-                    next = program.nests[index].start + 1;
-                } else {
-                    run_nest!(index);
+                    jump!(program.nests[index].start + 1);
                 }
-                step = program.steps.get(next);
-                continue;
+                run_nest!(index);
             }};
         }
         // A jump fetches its own next step instead of sharing the fetch at the end
         // of the loop. That makes it a branch the processor can predict, where one
         // shared fetch would wait for the cell every time.
         while let Some(&Step { by, action }) = step {
-            if MODE != TO_THE_END {
+            if MODE == RECORD {
                 if place.left == 0 || next == place.until {
                     break;
                 }
@@ -360,9 +321,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                 },
                 Action::Open(end) => {
                     if *cell == zero {
-                        next = end as usize + 1;
-                        step = program.steps.get(next);
-                        continue;
+                        jump!(end as usize + 1);
                     }
                 }
                 Action::AddClose {
@@ -375,9 +334,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                         .shift(pointer, shift as isize)
                         .map_err(|edge| stop(edge, next + 1))?;
                     if tape.cells[pointer] != zero {
-                        next = start as usize + 1;
-                        step = program.steps.get(next);
-                        continue;
+                        jump!(start as usize + 1);
                     }
                     next += 1;
                 }
@@ -395,9 +352,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                     if tape.cells[at] == zero {
                         pointer = at;
                     }
-                    next = turn + 2;
-                    step = program.steps.get(next);
-                    continue;
+                    jump!(turn + 2);
                 }
                 Action::Scan { end, change } => {
                     let end = end as usize;
@@ -405,22 +360,24 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                     pointer = tape
                         .scan(pointer, stride, change)
                         .map_err(|edge| stop(edge, end))?;
-                    next = end + 1;
-                    step = program.steps.get(next);
-                    continue;
+                    jump!(end + 1);
+                }
+                Action::Hunt { end, plus } => {
+                    let end = end as usize;
+                    let stride = program.steps[end - 1].by as isize;
+                    pointer = tape
+                        .hunt(pointer, stride, plus)
+                        .map_err(|edge| stop(edge, end - 1))?;
+                    jump!(end + 1);
                 }
                 Action::Move { end, to } => {
                     if tape.distribute(pointer, [to as isize]) {
-                        next = end as usize + 1;
-                        step = program.steps.get(next);
-                        continue;
+                        jump!(end as usize + 1);
                     }
                 }
                 Action::Split { end, first, second } => {
                     if tape.distribute(pointer, [first as isize, second as isize]) {
-                        next = end as usize + 1;
-                        step = program.steps.get(next);
-                        continue;
+                        jump!(end as usize + 1);
                     }
                 }
                 Action::Repeat { start, nest } => {
@@ -449,22 +406,17 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                         }
                     }
                     if tape.cells[pointer] != zero {
-                        next = start as usize + 1;
-                        step = program.steps.get(next);
-                        continue;
+                        jump!(start as usize + 1);
                     }
                 }
                 Action::Nest(index) => {
                     let index = index as usize;
                     if *cell == zero {
-                        next = program.after[index];
-                    } else if MODE == RECORD || nests[index].trials.get() > 0 {
-                        next += 1;
-                    } else {
+                        jump!(program.after[index]);
+                    }
+                    if MODE != RECORD && nests[index].trials.get() == 0 {
                         run_nest!(index);
                     }
-                    step = program.steps.get(next);
-                    continue;
                 }
                 Action::Round(index) => {
                     if *cell != zero {
@@ -498,24 +450,18 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                         take_over!();
                     }
                     pointer = at;
-                    next = block.end;
-                    step = program.steps.get(next);
-                    continue;
+                    jump!(block.end);
                 }
                 Action::Close(start) => {
                     if *cell != zero {
-                        next = start as usize + 1;
-                        step = program.steps.get(next);
-                        continue;
+                        jump!(start as usize + 1);
                     }
                 }
                 Action::Transfer(index) => {
                     let transfer = &program.transfers[index as usize];
                     // Without the shortcut, the loop's own steps come next.
                     if *cell == zero || tape.transfer(pointer, transfer) {
-                        next = transfer.end + 1;
-                        step = program.steps.get(next);
-                        continue;
+                        jump!(transfer.end + 1);
                     }
                 }
             }
@@ -728,29 +674,47 @@ impl<C: Cell> Tape<C> {
         true
     }
 
-    /// Test a block together so long searches can use vector instructions.
-    /// Leave the final move and any wrapping to the ordinary bounds check.
+    /// Searches for a 0 from this cell on, and adds to the ones on the way.
     #[inline]
     fn scan(&mut self, mut at: usize, stride: isize, change: u32) -> Result<usize, Edge> {
         let zero = C::default();
-        if change != 0 {
-            while self.cells[at] != zero {
-                self.cells[at] = self.cells[at].plus(change);
-                at = self.shift(at, stride)?;
-            }
-            return Ok(at);
+        if change == 0 {
+            return self.find(at, stride, zero);
         }
-        if self.cells[at] != zero {
+        while self.cells[at] != zero {
+            self.cells[at] = self.cells[at].plus(change);
+            at = self.shift(at, stride)?;
+        }
+        Ok(at)
+    }
+
+    /// Adds to this cell and takes the same back from the next one that holds just
+    /// that. If this one is 0, that's this one again and nothing changes.
+    #[inline]
+    fn hunt(&mut self, at: usize, stride: isize, plus: u32) -> Result<usize, Edge> {
+        self.cells[at] = self.cells[at].plus(plus);
+        let at = self.find(at, stride, C::default().plus(plus))?;
+        self.cells[at] = C::default();
+        Ok(at)
+    }
+
+    /// Searches for a value from this cell on.
+    ///
+    /// Tests a block together so long searches can use vector instructions.
+    /// Leaves the final move and any wrapping to the ordinary bounds check.
+    #[inline]
+    fn find(&self, mut at: usize, stride: isize, wanted: C) -> Result<usize, Edge> {
+        if self.cells[at] != wanted {
             // Many scans end on the very next cell.
             at = self.shift(at, stride)?;
-            if self.cells[at] == zero {
+            if self.cells[at] == wanted {
                 return Ok(at);
             }
             match stride {
-                1 => at = self.skip::<1, 16>(at, true),
-                -1 => at = self.skip::<1, 16>(at, false),
-                2 => at = self.skip::<2, 31>(at, true),
-                -2 => at = self.skip::<2, 31>(at, false),
+                1 => at = self.skip::<1, 16>(at, wanted, true),
+                -1 => at = self.skip::<1, 16>(at, wanted, false),
+                2 => at = self.skip::<2, 31>(at, wanted, true),
+                -2 => at = self.skip::<2, 31>(at, wanted, false),
                 _ => {
                     // For less common strides check the end of a group
                     // once. All intervening moves go the same way.
@@ -763,23 +727,23 @@ impl<C: Cell> Tape<C> {
                         let b = a.wrapping_add(step);
                         let c = b.wrapping_add(step);
                         let d = c.wrapping_add(step);
-                        if self.cells[a] == zero {
+                        if self.cells[a] == wanted {
                             return Ok(a);
                         }
-                        if self.cells[b] == zero {
+                        if self.cells[b] == wanted {
                             return Ok(b);
                         }
-                        if self.cells[c] == zero {
+                        if self.cells[c] == wanted {
                             return Ok(c);
                         }
-                        if self.cells[d] == zero {
+                        if self.cells[d] == wanted {
                             return Ok(d);
                         }
                         at = d;
                     }
                 }
             }
-            while self.cells[at] != zero {
+            while self.cells[at] != wanted {
                 at = self.shift(at, stride)?;
             }
         }
@@ -787,7 +751,12 @@ impl<C: Cell> Tape<C> {
     }
 
     #[inline]
-    fn skip<const STRIDE: usize, const WIDTH: usize>(&self, mut at: usize, right: bool) -> usize {
+    fn skip<const STRIDE: usize, const WIDTH: usize>(
+        &self,
+        mut at: usize,
+        wanted: C,
+        right: bool,
+    ) -> usize {
         debug_assert_eq!(WIDTH, 15 * STRIDE + 1);
         while let Some(chunk) = if right {
             self.cells[at..].first_chunk::<WIDTH>()
@@ -796,9 +765,7 @@ impl<C: Cell> Tape<C> {
         } {
             // Include both ends of the block. Use | so all 16 comparisons
             // are independent, then find the exact cell one step at a time.
-            if (0..16).fold(false, |found, i| {
-                found | (chunk[i * STRIDE] == C::default())
-            }) {
+            if (0..16).fold(false, |found, i| found | (chunk[i * STRIDE] == wanted)) {
                 break;
             }
             if right {

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Plays GitHub for the test of `turbofuck update`, which sets what it answers.
+case "$*" in
+*write-out*) eval "$LATEST" ;;
+*) printf '%s\n' "$INSTALLER" ;;
+esac

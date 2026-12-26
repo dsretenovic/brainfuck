@@ -82,10 +82,18 @@ fn run_plainly(
 
 fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) -> Option<Ending> {
     let expected = run_plainly(source, input, settings, patience)?;
-    // Work the loops out before the first step, and bit by bit on the way.
+    // Work the loops out before the first step, or on the way with a stop at
+    // every jump or now and then. With more steps that never run, the program
+    // goes on for longer with only some of its loops worked out.
+    let longer = [source, b"[-][", &b".>".repeat(30), b"]"].concat();
     let at_once = Patience {
         steps: 0,
         times: 0,
+        extra: 0,
+    };
+    let every_jump = Patience {
+        steps: 1,
+        times: 1,
         extra: 0,
     };
     let on_the_way = Patience {
@@ -93,7 +101,11 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
         times: (source.len() % 3) as u32,
         extra: 0,
     };
-    for patience in [at_once, on_the_way] {
+    for (source, patience) in [
+        (source, at_once),
+        (&longer, every_jump),
+        (source, on_the_way),
+    ] {
         let mut program = Program::parse(source).unwrap();
         program.patience = patience;
         let mut output = Vec::new();
@@ -167,6 +179,20 @@ impl Random {
         source.push(b']');
     }
 
+    /// A loop that hands a value on until a cell takes it back, like `[-<+]`. Now
+    /// and then it takes back another one.
+    fn hunt(&mut self, source: &mut Vec<u8>) {
+        let (give, take) = self.pick(&[(b'-', b'+'), (b'+', b'-')]);
+        let count = 1 + self.below(3);
+        let by = self.pick(&[-9, -4, -3, -2, -1, -1, 1, 1, 2, 3, 4, 9]);
+        source.push(b'[');
+        source.extend(std::iter::repeat_n(give, count));
+        self.shift(by, source);
+        let other = usize::from(self.below(16) == 0);
+        source.extend(std::iter::repeat_n(take, count + other));
+        source.push(b']');
+    }
+
     /// Moves by a distance and returns it.
     fn shift(&mut self, by: isize, source: &mut Vec<u8>) -> isize {
         let command = if by < 0 { b'<' } else { b'>' };
@@ -205,6 +231,8 @@ impl Random {
                     b"[[-]>+<]",
                     b"[->>[-]<<]",
                     b"[>[-]<[-]]",
+                    b"[+>-]",
+                    b"[-<<+]",
                 ])),
                 7 => {
                     let by = self.pick(&[-9, -4, -3, -2, -1, 1, 2, 3, 4, 5, 9]);
@@ -464,6 +492,14 @@ fn small_loops_run_in_one_go_like_their_commands() {
 #[test]
 fn searches_along_a_row_find_the_same_cells_with_every_shortcut() {
     compare_pieces(0x726f_7773_6f66_6365, |random, source| random.row(source));
+}
+
+#[test]
+fn values_are_handed_on_to_the_same_cells_as_by_the_commands() {
+    compare_pieces(0x6861_6e64_6564_6f6e, |random, source| {
+        random.changes(1, source);
+        random.hunt(source);
+    });
 }
 
 /// Each of these needs a check that is easy to forget: a move beyond the cells
