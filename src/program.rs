@@ -18,7 +18,9 @@ use std::ops::Range;
     allow(dead_code)
 )]
 pub(crate) mod nest;
+mod parser;
 use nest::{Block, Nest, Starts};
+use parser::Parser;
 
 /// One step of a program: move the pointer, then act on the cell it reached.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -295,186 +297,58 @@ pub struct Program<'a> {
     pub(crate) blocks: Vec<Block>,
     pub patience: Patience,
     regions: Vec<Region>,
+    has_regions: bool,
     /// How many steps ran.
     ran: u64,
     worked_out: bool,
 }
 
-/// Where each step starts in the source, if somebody wants to know.
-type Offsets = Option<Vec<usize>>;
-
 impl<'a> Program<'a> {
     /// Parses source code, or returns every bracket that has no partner.
     pub fn parse(source: &'a [u8]) -> Result<Self, Vec<Unmatched>> {
-        Self::read(source, &mut None)
-    }
-
-    fn read(source: &'a [u8], offsets: &mut Offsets) -> Result<Self, Vec<Unmatched>> {
-        let mut program = Self {
-            source,
-            // Room for a large program only takes memory once it's used.
-            steps: Vec::with_capacity(source.len().min(1 << 22)),
-            ..Self::default()
-        };
-        // Each open bracket, by step and offset, and the I/O before it.
-        let mut open: Vec<(usize, usize, usize)> = Vec::new();
-        let mut io = 0;
-        let mut unmatched = Vec::new();
-        let mut transfer = Transfer::default();
-        let mut next = 0;
-        while let Some(&byte) = source.get(next) {
-            let offset = next;
-            next += 1;
-            if matches!(byte, b'+' | b'-' | b'>' | b'<') {
-                while source.get(next) == Some(&byte) {
-                    next += 1;
-                }
-            }
-            let count = next - offset;
-            match byte {
-                b'+' => program.add(count as u32, offset, offsets),
-                b'-' => program.add((count as u32).wrapping_neg(), offset, offsets),
-                b'>' => program.shift(1, count, offset, offsets),
-                b'<' => program.shift(-1, count, offset, offsets),
-                b'.' | b',' => {
-                    io += 1;
-                    let output = byte == b'.';
-                    let action = if output {
-                        Action::Output
-                    } else {
-                        Action::Input
-                    };
-                    program.act(action, offset, offsets);
-                }
-                b'[' => {
-                    program.act(Action::Open(0), offset, offsets);
-                    open.push((program.steps.len() - 1, offset, io));
-                }
-                b']' => match open.pop() {
-                    Some((start, _, before)) => {
-                        program.act(Action::Close(index(start)), offset, offsets);
-                        program.close(start, &mut transfer);
-                        if let Some(offsets) = offsets {
-                            offsets.truncate(program.steps.len());
-                        }
-                        if before == io {
-                            program.add_region(start, open.is_empty());
-                        }
-                    }
-                    None => unmatched.push(Unmatched {
-                        bracket: ']',
-                        offset,
-                    }),
-                },
-                _ => {}
-            }
-        }
-        unmatched.extend(open.into_iter().map(|(_, offset, _)| Unmatched {
-            bracket: '[',
-            offset,
-        }));
-        if unmatched.is_empty() {
-            Ok(program)
-        } else {
-            unmatched.sort_by_key(|bracket| bracket.offset);
-            Err(unmatched)
-        }
+        Parser::<false>::new(source).read()
     }
 
     /// Where one of the moves of a step is in the source, after this many others.
     /// Only an error message needs this, so it's worth reading the source again
     /// instead of keeping it for all steps.
     pub fn offset(&self, step: usize, moves: usize) -> usize {
-        let mut offsets = Some(Vec::new());
-        let _ = Self::read(self.source, &mut offsets);
-        let start = offsets.map_or(0, |offsets| offsets[step]);
+        let mut parser = Parser::<true>::new(self.source);
+        let _ = parser.read();
+        let start = parser.offsets[step];
         let commands = self.source[start..].iter().enumerate();
         let mut moved = commands.filter(|(_, byte)| matches!(byte, b'<' | b'>'));
         start + moved.nth(moves).map_or(0, |(distance, _)| distance)
     }
 
-    fn push(&mut self, step: Step, offset: usize, offsets: &mut Offsets) {
-        self.steps.push(step);
-        if let Some(offsets) = offsets {
-            offsets.push(offset);
-        }
-    }
-
-    /// Gives the action to the move before it, or to a step of its own.
-    fn act(&mut self, action: Action, offset: usize, offsets: &mut Offsets) {
-        match self.steps.last_mut() {
-            Some(step) if step.action == Action::Stay => step.action = action,
-            _ => self.push(Step { by: 0, action }, offset, offsets),
-        }
-    }
-
-    fn add(&mut self, amount: u32, offset: usize, offsets: &mut Offsets) {
-        match self.steps.last_mut() {
-            Some(Step {
-                action: Action::Add(total) | Action::Set(total),
-                ..
-            }) => *total = total.wrapping_add(amount),
-            _ => self.act(Action::Add(amount), offset, offsets),
-        }
-    }
-
-    /// Joins moves only in the same direction, because the first of two others
-    /// can leave the tape.
-    fn shift(&mut self, way: i32, count: usize, mut offset: usize, offsets: &mut Offsets) {
-        let mut left = count;
-        while left > 0 {
-            let count = left.min(i32::MAX as usize);
-            let by = way * count as i32;
-            match self.steps.last_mut() {
-                Some(Step {
-                    by: before,
-                    action: Action::Stay,
-                }) if before.signum() == way && before.checked_add(by).is_some() => *before += by,
-                _ => {
-                    let action = Action::Stay;
-                    self.push(Step { by, action }, offset, offsets);
-                }
-            }
-            offset += count;
-            left -= count;
-        }
-    }
-
-    /// Finds a shortcut for the loop that just ended.
-    fn close(&mut self, start: usize, transfer: &mut Transfer) {
-        let end = self.steps.len() - 1;
-        let stride = self.steps[end].by;
-        let change = match &self.steps[start + 1..end] {
-            [] => Some(0),
-            [
-                Step {
-                    by: 0,
-                    action: Action::Add(amount),
-                },
-            ] => Some(*amount),
-            _ => None,
+    /// The only cell that the flat loop between two brackets adds its own to,
+    /// if that's all it does.
+    fn moves_to(&self, start: usize, end: usize) -> Option<i32> {
+        let [
+            Step {
+                by: a,
+                action: Action::Add(first),
+            },
+            Step {
+                by: b,
+                action: Action::Add(second),
+            },
+            Step { by: back, .. },
+        ] = self.steps[start + 1..=end]
+        else {
+            return None;
         };
-        if let Some(change) = change {
-            if stride != 0 {
-                let end = index(end);
-                self.steps[start].action = Action::Scan { end, change };
-                self.join_scans(start, stride);
-                return;
-            }
-            if matches!(change, 1 | u32::MAX) {
-                self.steps.truncate(start + 1);
-                self.steps[start].action = Action::Set(0);
-                return;
-            }
-        }
+        // One of the two cells is the loop's own.
+        let (to, sum) = if a == 0 { (b, second) } else { (a, first) };
+        let own = if a == 0 { first } else { second };
+        let there = a.wrapping_add(b).wrapping_add(back) == 0 && (a == 0 || back == 0);
+        let counts = own == u32::MAX && sum == 1 || own == 1 && sum == u32::MAX;
+        (there && counts).then_some(to)
+    }
 
-        if transfer.work_out(self, start, end).is_some() {
-            self.steps[start].action = transfer.as_action().unwrap_or_else(|| {
-                self.transfers.push(transfer.clone());
-                Action::Transfer(index(self.transfers.len() - 1))
-            });
-            return;
-        }
+    /// Prepares a loop without a shortcut.
+    fn end_loop(&mut self, start: usize, end: usize) {
+        let stride = self.steps[end].by;
         self.steps[start].action = match self.steps[start + 1..end] {
             [
                 Step {
@@ -545,23 +419,36 @@ impl<'a> Program<'a> {
         }))
     }
 
-    /// Notes a loop without I/O, instead of those in it.
-    fn add_region(&mut self, start: usize, alone: bool) {
-        let Some(Step {
-            action: Action::Open(end),
-            ..
-        }) = self.steps.get(start)
-        else {
+    /// Finds the outermost loops without I/O, unless that has been done before.
+    fn find_regions(&mut self) {
+        if std::mem::replace(&mut self.has_regions, true) {
             return;
-        };
-        while self.regions.pop_if(|inner| inner.start > start).is_some() {}
-        self.regions.push(Region {
-            start,
-            end: *end as usize,
-            alone,
-            ran: 0,
-            worked_out: false,
-        });
+        }
+        // The loops around a step, and how much I/O came before each.
+        let mut around = Vec::new();
+        let mut io = 0;
+        for (end, step) in self.steps.iter().enumerate() {
+            match step.action {
+                Action::Output | Action::Input => io += 1,
+                Action::Open(_) => around.push((end, io)),
+                Action::Close(start) => {
+                    let start = start as usize;
+                    let this = around.pop_if(|&mut (first, _)| first == start);
+                    if this != Some((start, io)) {
+                        continue;
+                    }
+                    while self.regions.pop_if(|inner| inner.start > start).is_some() {}
+                    self.regions.push(Region {
+                        start,
+                        end,
+                        alone: around.is_empty(),
+                        ran: 0,
+                        worked_out: false,
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Notes that the program ran as many steps as [`Patience`] says, and this
@@ -574,6 +461,7 @@ impl<'a> Program<'a> {
             extra,
             ..
         } = self.patience;
+        self.find_regions();
         let worth =
             |ran: u64, length: usize| ran >= (length as u64 + u64::from(extra)) * u64::from(times);
         self.ran += u64::from(steps);
@@ -603,6 +491,7 @@ impl<'a> Program<'a> {
             return;
         }
         self.worked_out = true;
+        self.find_regions();
         for index in 0..self.regions.len() {
             if !self.regions[index].worked_out {
                 self.work_out_region(index);
