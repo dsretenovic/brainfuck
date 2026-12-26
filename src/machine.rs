@@ -170,8 +170,7 @@ pub fn run(
     result.and(flushed)
 }
 
-/// Runs a program until it's worth it to do more than one step after the other,
-/// and then the rest of it with or without a JIT.
+/// Runs a program on a new tape.
 fn execute<C: Cell>(
     program: &mut Program,
     settings: &Settings,
@@ -186,31 +185,11 @@ fn execute<C: Cell>(
         cells: &mut memory[jit::MARGIN..][..settings.tape.get()],
         wrap: settings.wrap,
     };
-    let mut place = Place::default();
     if settings.jit && jit::SUPPORTED {
-        let mut shared = nest::Shared::new(program, &mut io, nest::Learned::default());
-        if program.patience.draft > 0 {
-            place.left = program
-                .patience
-                .draft
-                .saturating_add(program.steps.len() as u32);
-            let mut run = Run {
-                program,
-                tape: &mut tape,
-                nests: &[],
-                shared: &mut shared,
-            };
-            place = run.steps::<SOME>(place)?;
-            if place.step >= program.steps.len() {
-                return Ok(());
-            }
-        }
-        if let Some(draft) = jit::Draft::new(&mut shared, &tape) {
-            let learned = shared.learned;
-            return with_jit(program, &mut tape, &mut io, learned, draft, place);
-        }
+        with_jit(program, &mut tape, &mut io)
+    } else {
+        without_jit(program, &mut tape, &mut io, Place::default())
     }
-    without_jit(program, &mut tape, &mut io, place)
 }
 
 /// Runs a program a few steps at a time, until its loops are worked out as far
@@ -256,24 +235,53 @@ fn without_jit<C: Cell>(
     }
 }
 
+/// Runs a program one step after the other, and turns each loop that takes a
+/// while into machine code. No other loop is around such a loop, so the program
+/// never gets there again once it has ended.
+fn with_jit<C: Cell>(program: &mut Program, tape: &mut Tape<C>, io: &mut Io) -> Result<(), Stop> {
+    let mut nests = Vec::new();
+    let mut learned = nest::Learned::default();
+    let mut place = Place::default();
+    let (mut outer, mut first) = (0, true);
+    loop {
+        let mut shared = nest::Shared::new(program, io, learned);
+        let mut run = Run {
+            program,
+            tape,
+            nests: &[],
+            shared: &mut shared,
+        };
+        let Some(steps) = run.until_worth_it(&mut place, &mut outer, first)? else {
+            return Ok(());
+        };
+        let Some(draft) = jit::Draft::new(&mut shared, tape, steps.clone()) else {
+            return without_jit(program, tape, io, place);
+        };
+        learned = shared.learned;
+        (outer, first) = (steps.end, false);
+        place = with_draft(program, tape, io, &mut learned, &mut nests, draft, place)?;
+    }
+}
+
 /// How often a draft comes back before what the program has printed goes out. It
 /// comes back every few microseconds, or a bit later for very large programs, and
 /// most of them end sooner than that.
 const EARLY: u32 = 16;
 
-/// Runs a program with its draft, and compiles loops once they are worth it.
-fn with_jit<C: Cell>(
+/// Runs a part of a program with its draft, compiles loops once they are worth
+/// it, and returns where the program goes on after that part.
+fn with_draft<C: Cell>(
     program: &mut Program,
     tape: &mut Tape<C>,
     io: &mut Io,
-    mut learned: nest::Learned<C>,
+    learned: &mut nest::Learned<C>,
+    nests: &mut Vec<nest::Routines<C>>,
     mut draft: jit::Draft,
     mut place: Place,
-) -> Result<(), Stop> {
-    let mut nests: Vec<nest::Routines<C>> = Vec::new();
+) -> Result<Place, Stop> {
     let mut early = 0..EARLY;
     loop {
-        let mut shared = nest::Shared::new(program, io, learned);
+        let mut shared = nest::Shared::new(program, io, std::mem::take(learned));
         // The loops are up to the draft.
         let mut run = Run {
             program,
@@ -282,17 +290,17 @@ fn with_jit<C: Cell>(
             shared: &mut shared,
         };
         let chosen = loop {
-            let ran = draft.run(&nests, run.tape.cells, place, run.shared)?;
+            let ran = draft.run(nests, run.tape.cells, place, run.shared)?;
             if early.next().is_none() {
                 run.shared.io.be_prompt()?;
             }
             match ran {
-                Ran::Done => return Ok(()),
                 Ran::Steps(at) => {
                     // It can go on after the next jump.
                     place = run.steps::<SOME>(Place { left: 1, ..at })?;
-                    if place.step >= program.steps.len() {
-                        return Ok(());
+                    if !draft.has(place.step) {
+                        *learned = shared.learned;
+                        return Ok(place);
                     }
                 }
                 Ran::Over(at) => {
@@ -306,7 +314,7 @@ fn with_jit<C: Cell>(
         };
         // A routine can take any amount of time.
         shared.io.be_prompt()?;
-        learned = shared.learned;
+        *learned = shared.learned;
         program.work_out_loop(chosen.start, chosen.end, chosen.repeats);
         if chosen.repeats {
             learned.cache = LoopCache::after_draft(chosen.start);
@@ -325,7 +333,7 @@ fn with_jit<C: Cell>(
                 this.runs < 2 * outer.runs && routines(outer).is_some_and(|nest| nest.is_better())
             });
             if let Some(nest) = routines(this) {
-                nest.after_draft(this, covered, tape.cells.len(), &mut learned);
+                nest.after_draft(this, covered, tape.cells.len(), learned);
             }
         }
         if let Action::Nest(index) = program.steps[chosen.start].action {
@@ -348,8 +356,6 @@ struct Chosen {
 /// What a draft needs before it can go on.
 #[allow(dead_code, reason = "without a JIT, there are no drafts")]
 enum Ran {
-    /// The program has ended.
-    Done,
     /// The next steps have to run without it.
     Steps(Place),
     /// A loop's counter is over.
@@ -434,6 +440,56 @@ struct Run<'a, 'i, 's, 't, C> {
 }
 
 impl<C: Cell> Run<'_, '_, '_, '_, C> {
+    /// Runs one step after the other until one of the loops that no other one is
+    /// around has taken so long that it's worth a draft. Returns the steps for
+    /// that, or nothing once the program has ended.
+    ///
+    /// The step `outer` isn't in a loop, and comes before `place` or right there.
+    fn until_worth_it(
+        &mut self,
+        place: &mut Place,
+        outer: &mut usize,
+        first: bool,
+    ) -> Result<Option<Range<usize>>, Stop> {
+        let program = self.program;
+        let (count, draft) = (program.steps.len(), program.patience.draft);
+        // A look now and then takes less time than to count each loop's steps.
+        let some = (draft / 6).max(1);
+        let (mut all, mut here) = (0, 0);
+        loop {
+            *place = self.steps::<SOME>(Place {
+                left: some,
+                ..*place
+            })?;
+            if place.step >= count {
+                return Ok(None);
+            }
+            let before = *outer;
+            let mut end = program.last(*outer) + 1;
+            while end <= place.step {
+                *outer = end;
+                end = program.last(end) + 1;
+            }
+            all += some;
+            here = if *outer == before { here + some } else { 0 };
+            // The memory for the code takes most of the time, unless it's there.
+            let size = end - *outer;
+            let worth = if first {
+                draft.saturating_mul((size / 512).max(1) as u32)
+            } else {
+                0
+            };
+            if *outer == place.step || here < worth && all / 2 < worth {
+                continue;
+            }
+            // Loops that follow a small one share its code.
+            while end < count && end - *outer < 256 {
+                end = program.last(end) + 1;
+            }
+            return Ok(Some(*outer..end));
+        }
+    }
+
     /// Runs the program from this place on and returns where it stopped.
     #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn steps<const MODE: u8>(&mut self, mut place: Place) -> Result<Place, Stop> {

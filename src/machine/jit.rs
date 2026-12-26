@@ -113,11 +113,13 @@ pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize
     Some(address)
 }
 
-/// A whole program as machine code that does one step after the other. Loops
-/// that turn out to be worth more run with their routines.
+/// Machine code that does one step after the other. Loops that turn out to be
+/// worth more run with their routines.
 pub struct Draft {
     code: usize,
-    /// Where it can be entered, by step.
+    /// The steps it's for.
+    steps: Range<usize>,
+    /// Where it can be entered, by step from the first one on.
     places: Vec<u32>,
     /// The part that calls such a routine.
     round: usize,
@@ -142,14 +144,20 @@ struct Count {
 }
 
 impl Draft {
-    pub fn new<C: Cell>(shared: &mut Shared<C>, tape: &Tape<C>) -> Option<Self> {
-        let (program, tape) = (shared.program, (tape.cells.len(), tape.wrap));
-        let (code, draft) =
-            shared.learned.jit.memory()?.add(|room| {
-                draft::Draft::new(program, &functions::<C>(), scale::<C>(), tape, room)
-            })?;
+    /// Writes the code for these steps, which begin with a loop.
+    pub fn new<C: Cell>(
+        shared: &mut Shared<C>,
+        tape: &Tape<C>,
+        steps: Range<usize>,
+    ) -> Option<Self> {
+        let (program, wrap) = (shared.program, tape.wrap);
+        let (code, draft) = shared.learned.jit.memory()?.add(|room| {
+            let functions = functions::<C>();
+            draft::Draft::new(program, steps.clone(), &functions, scale::<C>(), wrap, room)
+        })?;
         let mut new = Self {
             code,
+            steps,
             places: draft.places,
             round: draft.round,
             counts: Vec::with_capacity(draft.loops.len()),
@@ -176,6 +184,11 @@ impl Draft {
             new.counters.push(set);
         }
         Some(new)
+    }
+
+    /// Whether the code is for this step.
+    pub fn has(&self, step: usize) -> bool {
+        self.steps.contains(&step)
     }
 
     /// How many steps a loop has to run before it's worth more than a draft.
@@ -343,13 +356,14 @@ impl Draft {
         let Some(memory) = &mut jit.memory else {
             return;
         };
-        let round = self.places[nest.start + 1] as usize;
+        let place = |step: usize| self.places[step - self.steps.start] as usize;
+        let round = place(nest.start + 1);
         let address = self.code + size_of::<u32>() * round;
         let round = Round {
             start: round,
             // SAFETY: the code is still there.
             first: unsafe { *(address as *const u32) },
-            after: self.places[nest.end + 1] as usize,
+            after: place(nest.end + 1),
         };
         let start = (memory.next() - self.code) / size_of::<u32>();
         let added = memory.add(|room| {
@@ -370,7 +384,7 @@ impl Draft {
         place: Place,
         shared: &mut Shared<C>,
     ) -> Result<Ran, Stop> {
-        let entry = self.places[place.step];
+        let entry = self.places[place.step - self.steps.start];
         if entry == draft::NOWHERE {
             return Ok(Ran::Steps(place));
         }
@@ -411,8 +425,6 @@ impl Draft {
                 step: step - over,
                 ..place
             })
-        } else if step + 1 == self.places.len() {
-            Ran::Done
         } else {
             Ran::Steps(Place {
                 pointer,

@@ -1,4 +1,4 @@
-//! A first version of a whole program in machine code.
+//! A first version of some steps in machine code.
 //!
 //! This turns one step after the other into a few instructions, without looking
 //! at what a loop does. That takes about as long as running each step a few
@@ -10,6 +10,8 @@
 //!
 //! Each loop counts how often it goes around. That tells which loops are worth
 //! more than a draft.
+
+use std::ops::Range;
 
 use super::arch::{Assembler, Jump, REACH, Register};
 use super::compiler::Functions;
@@ -30,9 +32,9 @@ const NEAR: usize = 4;
 const VALUE: Register = Register::PASSED;
 const OTHER: Register = Register::new(0);
 
-/// What's known about the code of a program.
+/// What's known about the code.
 pub struct Draft {
-    /// Where it can be entered, by step.
+    /// Where it can be entered, by step from the first one on.
     pub places: Vec<u32>,
     /// All loops, in order.
     pub loops: Vec<Loop>,
@@ -95,6 +97,7 @@ struct Writer<'a> {
     program: &'a Program<'a>,
     functions: &'a Functions,
     code: Assembler<'a>,
+    first: usize,
     places: Vec<u32>,
     parts: Parts,
     loops: Vec<Loop>,
@@ -121,49 +124,47 @@ struct Writer<'a> {
 }
 
 impl Draft {
-    /// Writes all steps into this room, and also returns how many instructions
+    /// Writes these steps into the room, and also returns how many instructions
     /// that takes. Returns nothing if there are too many, or if some move is too
     /// far.
     #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     pub fn new(
         program: &Program,
+        steps: Range<usize>,
         functions: &Functions,
         scale: u32,
-        (len, wrap): (usize, bool),
+        wrap: bool,
         room: &mut [u32],
     ) -> Option<(usize, Self)> {
-        let count = program.steps.len();
         let mut writer = Writer {
             program,
             functions,
             code: Assembler::new(scale, room),
-            places: vec![NOWHERE; count + 1],
+            first: steps.start,
+            places: vec![NOWHERE; steps.len() + 1],
             parts: Parts::default(),
             loops: Vec::with_capacity(64),
             open: Vec::with_capacity(16),
             steps: 0,
             io: false,
             at: 0,
-            // A program starts at the first cell, and all of them are empty.
-            window: (0, i32::try_from(len - 1).unwrap_or(i32::MAX)),
+            window: (0, 0),
             wrap,
-            known: Some((0, Known::Number(0))),
+            known: None,
             outside: Vec::with_capacity(16),
             since: 0,
         };
         writer.begin();
-        writer.enter_here(0);
-        let mut next = 0;
-        while let Some(&step) = program.steps.get(next) {
-            next = writer.step(next, step)? + 1;
+        let mut next = steps.start;
+        while next < steps.end {
+            next = writer.step(next, program.steps[next])? + 1;
             // What's rare takes about as much room as the rest at most.
             if writer.code.position() - writer.since > REACH / 4 {
                 writer.rest();
             }
         }
         writer.go();
-        writer.enter_here(count);
-        writer.code.leave_with(count as u32, writer.parts.leave);
+        writer.code.leave_with(steps.end as u32, writer.parts.leave);
         writer.rare();
         let draft = Self {
             places: writer.places,
@@ -202,7 +203,7 @@ impl Writer<'_> {
     }
 
     fn enter_here(&mut self, step: usize) {
-        self.places[step] = self.code.position() as u32;
+        self.places[step - self.first] = self.code.position() as u32;
     }
 
     /// Ends a part of the code, because most jumps don't lead far enough to leave
@@ -542,7 +543,7 @@ impl Writer<'_> {
             self.code.count_down(open.index);
         } else {
             let trimmed = self.load();
-            let round = self.places[start + 1] as usize;
+            let round = self.places[start + 1 - self.first] as usize;
             self.code.count_round(VALUE, trimmed, open.index, round);
             let done = self.code.test(VALUE, 0, true, true);
             self.code.leave_with(start as u32 + 1, self.parts.over);

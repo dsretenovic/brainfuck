@@ -32,8 +32,12 @@ pub fn exits(_: &Nest, _: &Program) -> u32 {
 pub struct Draft;
 
 impl Draft {
-    pub fn new<C: Cell>(_: &mut Shared<C>, _: &Tape<C>) -> Option<Self> {
+    pub fn new<C: Cell>(_: &mut Shared<C>, _: &Tape<C>, _: Range<usize>) -> Option<Self> {
         None
+    }
+
+    pub fn has(&self, _: usize) -> bool {
+        false
     }
 
     pub fn seen(&self, _: Range<usize>) -> Vec<Seen> {

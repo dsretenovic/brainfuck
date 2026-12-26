@@ -246,8 +246,9 @@ pub struct Patience {
     /// How many more steps to count than there are. Working out even the
     /// smallest loop takes a while, because that code has to be loaded first.
     pub extra: u32,
-    /// How many steps to run before all of them become simple machine code, on
-    /// top of as many as there are. With 0 they do at once.
+    /// How many steps to run in a loop that no other one is around before it
+    /// becomes simple machine code. A large loop has to run more of them, because
+    /// it takes longer to write.
     pub draft: u32,
     /// How many steps of that code a loop has to run for each one in it before
     /// it's compiled.
@@ -267,7 +268,7 @@ impl Default for Patience {
             steps: 1024,
             times: 4,
             extra: 4096,
-            draft: 1024,
+            draft: 1536,
             worth: 200,
             first: 250_000,
             rounds: 2,
@@ -402,6 +403,20 @@ impl<'a> Program<'a> {
             && let Action::Scan { end, change: 0 } = self.steps[first as usize].action
         {
             self.steps[first as usize].action = Action::ReturnScan { turn: end, change };
+        }
+    }
+
+    /// The last step of the loop that starts here, or the step itself.
+    pub(crate) fn last(&self, step: usize) -> usize {
+        match self.steps[step].action {
+            Action::Open { end, .. }
+            | Action::Scan { end, .. }
+            | Action::ReturnScan { turn: end, .. }
+            | Action::Hunt { end, .. }
+            | Action::Move { end, .. }
+            | Action::Split { end, .. } => end as usize,
+            Action::Transfer(index) => self.transfers[index as usize].end,
+            _ => step,
         }
     }
 
