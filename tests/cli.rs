@@ -284,24 +284,27 @@ fn a_reader_that_has_seen_enough_ends_the_program_quietly() {
 /// A copy of turbofuck outside a build folder updates with the installer. A
 /// stand-in for curl plays GitHub and hands out an installer that only notes
 /// what it was asked to do.
+///
+/// This process writes neither of the two programs. Linux doesn't start a file
+/// that's still open for writing, and it would be open for a moment in whatever
+/// another test starts meanwhile.
 #[cfg(unix)]
 #[test]
 fn an_update_runs_the_installer_for_the_latest_version() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
 
     let folder = fs::canonicalize(folder("update")).unwrap();
     let copy = folder.join("turbofuck");
-    fs::copy(env!("CARGO_BIN_EXE_turbofuck"), &copy).unwrap();
-    let curl = folder.join("curl");
-    let update = |answer: &str, installer: &str| {
-        let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*write-out*) {answer} ;;\n*) echo '{installer}' ;;\nesac\n"
-        );
-        fs::write(&curl, script).unwrap();
-        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
-        std::process::Command::new(&copy)
+    let built = env!("CARGO_BIN_EXE_turbofuck");
+    let copied = Command::new("cp").arg(built).arg(&copy).status().unwrap();
+    assert!(copied.success());
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let update = |latest: &str, installer: &str| {
+        Command::new(&copy)
             .arg("update")
-            .env("PATH", format!("{}:/usr/bin:/bin", folder.display()))
+            .env("PATH", format!("{fixtures}:/usr/bin:/bin"))
+            .env("LATEST", latest)
+            .env("INSTALLER", installer)
             .env("HOME", &folder)
             .env_remove("CARGO_HOME")
             .output()
