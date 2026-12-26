@@ -255,7 +255,7 @@ struct Place {
     step: usize,
     /// How many steps it can take.
     left: u32,
-    /// The step to stop at.
+    /// The step to stop at, or at the first one after it.
     until: usize,
     /// The step that took the last of `left`.
     last: usize,
@@ -376,7 +376,7 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
         // shared fetch would wait for the cell every time.
         while let Some(&Step { by, action }) = step {
             if MODE == RECORD {
-                if place.left == 0 || next == place.until {
+                if place.left == 0 || next >= place.until {
                     break;
                 }
                 place.left -= 1;
@@ -469,12 +469,16 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
                         let repeated =
                             cache.repeat(program, start as usize, &mut tape.cells[pointer..]);
                         if let Some(nest) = watched {
+                            // Only rounds that end where they began can repeat.
+                            let stayed = cache.pointer == pointer;
                             nest.trials.set(if repeated {
                                 TRIAL
                             } else {
-                                nest.trials.get() - 1
+                                let one = if stayed { 1 } else { TRIAL / MOVES };
+                                nest.trials.get().saturating_sub(one)
                             });
                         }
+                        cache.pointer = pointer;
                     }
                     if tape.cells[pointer] != zero {
                         jump!(start as usize + 1);
@@ -559,8 +563,10 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
 // affect the cost of a miss, never what the program computes.
 const WINDOW: usize = 28;
 const WARMUP: usize = 8192;
-/// After how many rounds without a repetition a loop stops being watched.
+/// After how many rounds without a repetition a loop stops being watched, and
+/// after how many that moved the pointer.
 const TRIAL: u32 = WARMUP as u32 + 1024;
+const MOVES: u32 = 16;
 
 /// How many steps an experiment with such a loop can take.
 const EXPERIMENT: u32 = 65_536;
@@ -573,6 +579,8 @@ struct LoopCache<C> {
     rounds: usize,
     /// Whether to learn again: not yet, in this round, or never.
     again: Option<bool>,
+    /// Where the last round ended.
+    pointer: usize,
 }
 
 impl<C: Cell> Default for LoopCache<C> {
@@ -584,6 +592,7 @@ impl<C: Cell> Default for LoopCache<C> {
             after: [C::default(); WINDOW],
             rounds: 0,
             again: Some(false),
+            pointer: 0,
         }
     }
 }
