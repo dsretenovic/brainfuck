@@ -9,8 +9,8 @@ Our goal is to run each program faster than every other correct interpreter in t
 | Goal | Latest evidence |
 | --- | --- |
 | Lead on every [standard program](PROGRAMS.md#standard) without a JIT | <!-- score:begin -->**15/15** at [`ea5a853`](https://github.com/dsretenovic/turbofuck/commit/ea5a8533dca0a02129aea20b63417ac0fd7a4b64) on Apple M5 Pro · macOS 27.3.1 · arm64<!-- score:end --> |
-| Lead on every additional [heavy program](PROGRAMS.md#heavy) without a JIT | [PR #44](https://github.com/dsretenovic/turbofuck/pull/44) reported 36/36 alongside the original 12. A full run under the current method is pending. |
-| Lead on every [short program](PROGRAMS.md#short) without a JIT | [PR #46](https://github.com/dsretenovic/turbofuck/pull/46) reported 50 ahead, 33 within 2% and 49 behind. [Track the remaining gaps](https://github.com/dsretenovic/turbofuck/issues/47). |
+| Lead on every additional [heavy program](PROGRAMS.md#heavy) without a JIT | [PR #50](https://github.com/dsretenovic/turbofuck/pull/50) reported 36/36 alongside the original 12, measured at [`956c88a`](https://github.com/dsretenovic/turbofuck/commit/956c88ab5d8bffda05ede7f8b6ba7d5976b6c456). A full run under the current method is pending. |
+| Lead on every [short program](PROGRAMS.md#short) without a JIT | [PR #50](https://github.com/dsretenovic/turbofuck/pull/50) reported 87 ahead, 45 within 2% and none further behind, measured at [`956c88a`](https://github.com/dsretenovic/turbofuck/commit/956c88ab5d8bffda05ede7f8b6ba7d5976b6c456). The 45 are too close to count as leads. |
 | Offer a JIT mode alongside the interpreter | Only the interpreter is available. It selects precompiled routines for common loops. |
 | Lead on the same programs with JIT enabled | Pending a JIT. Use the same inputs and output checks, and rank only JIT runs. |
 | Verify the results across architectures | Measured on Apple silicon. Linux x86-64 and the other supported targets still need independent runs. |
@@ -199,6 +199,7 @@ The non-JIT engine learned to run whole nests of loops in [PR #42](https://githu
 | Before [startup and loading changes](https://github.com/dsretenovic/turbofuck/pull/44) | 19 | 2 | 111 |
 | After those changes | 46 | 19 | 67 |
 | After [faster file arguments](https://github.com/dsretenovic/turbofuck/pull/46) | 50 | 33 | 49 |
+| After [closing the largest gaps](https://github.com/dsretenovic/turbofuck/pull/50) | 87 | 45 | 0 |
 
 ### Release comparisons
 
