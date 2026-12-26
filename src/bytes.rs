@@ -31,6 +31,7 @@ global_asm!(
     ".p2align 2",
     concat!(".globl ", name!("memcpy")),
     concat!(".globl ", name!("memmove")),
+    concat!(".alt_entry ", name!("memmove")),
     concat!(name!("memcpy"), ":"),
     concat!(name!("memmove"), ":"),
     "sub x3, x0, x1",
@@ -88,11 +89,14 @@ global_asm!(
     most = const MOST,
 );
 
+// The linker takes each name for the start of something that it can move or leave
+// out on its own, except for another entry of what's before it.
 global_asm!(
     ".section __TEXT,__start,regular,pure_instructions",
     ".p2align 2",
     concat!(".globl ", name!("bzero")),
     concat!(".globl ", name!("memset")),
+    concat!(".alt_entry ", name!("memset")),
     concat!(name!("bzero"), ":"),
     "mov x2, x1",
     "mov w1, #0",
