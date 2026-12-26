@@ -57,6 +57,8 @@ struct Block {
     early: bool,
     /// Whether the timer is running.
     timed: bool,
+    /// How many bytes to collect before they're written.
+    size: usize,
     /// Nothing until the first block is full or the timer has gone off: many
     /// programs end before that.
     pace: Option<Pace>,
@@ -67,18 +69,12 @@ struct Pace {
     /// When it was measured first, and last.
     began: Instant,
     last: Instant,
-    /// How many bytes to collect before they're written.
-    size: usize,
 }
 
 impl Pace {
     fn new() -> Self {
         let began = Instant::now();
-        Self {
-            began,
-            last: began,
-            size: 1,
-        }
+        Self { began, last: began }
     }
 
     /// How long the program should print into a block. Writing one takes about a
@@ -91,18 +87,19 @@ impl Pace {
         ((now - self.began) / 128).clamp(LEAST, MOST)
     }
 
-    /// Measures again, after this many bytes.
-    fn measure(&mut self, count: usize) {
+    /// Measures again, after this many bytes. Returns how many to collect next, if
+    /// it was this many the last time.
+    fn measure(&mut self, count: usize, size: usize) -> usize {
         let now = Instant::now();
         let (goal, taken) = (self.goal(now), now - self.last);
         self.last = now;
-        self.size = if taken < goal {
+        if taken < goal {
             // Not much more at once, because it may take a break soon.
-            (2 * self.size).min(SIZE)
+            (2 * size).min(SIZE)
         } else {
             let count = count as u128 * goal.as_nanos() / taken.as_nanos();
             (count as usize).max(1)
-        };
+        }
     }
 }
 
@@ -124,6 +121,7 @@ static SHARED: Shared = Shared {
         start: 0,
         early: true,
         timed: false,
+        size: SIZE,
         pace: None,
     }),
 };
@@ -141,11 +139,10 @@ impl Block {
     /// [`Blocks`] again.
     fn clear(&mut self) {
         self.start = 0;
-        let size = self.pace.as_ref().map_or(SIZE, |pace| pace.size);
-        self.timed = self.timed || size > 1 && !self.early && start();
+        self.timed = self.timed || self.size > 1 && !self.early && start();
         // Later nothing can wait without the timer.
         let room = if self.timed || self.early {
-            size - 1
+            self.size - 1
         } else {
             0
         };
@@ -190,6 +187,9 @@ extern "C" fn late(_: c_int) {
         block.timed = !waiting.is_empty();
         // The next byte goes straight out, and shows how fast the program is.
         ROOM.close();
+        if block.pace.is_none() {
+            block.size = 1;
+        }
         if block.timed {
             // SAFETY: these bytes are there.
             let count = unsafe { write(1, waiting.as_ptr().cast(), waiting.len()) };
@@ -239,7 +239,8 @@ impl Write for Blocks {
                 ROOM.open(next.add(1), ptr::null_mut());
             }
             let count = next.addr() + 1 - BYTES.0.get().addr();
-            block.pace.get_or_insert_with(Pace::new).measure(count);
+            let pace = block.pace.get_or_insert_with(Pace::new);
+            block.size = pace.measure(count, block.size);
             self.write_out(block)
         })?;
         Ok(1)
@@ -271,11 +272,20 @@ impl Output for Blocks {
             }
             block.early = false;
             block.timed = start();
-            if block.timed {
-                Ok(())
-            } else {
-                self.write_out(block)
+            if !block.timed {
+                return self.write_out(block);
             }
+            if block.pace.is_none() {
+                // So much has taken as long as a block may take at first. The
+                // timer would only notice much later that no more is coming.
+                let count = block.waiting().len();
+                block.size = count.max(1);
+                let next = ROOM.next();
+                // SAFETY: both ends are in the block, and only the program writes
+                // to the bytes between them.
+                unsafe { ROOM.open(next, next.add(block.size.min(SIZE - count) - 1)) };
+            }
+            Ok(())
         })
     }
 }
