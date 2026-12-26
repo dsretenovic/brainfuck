@@ -82,8 +82,10 @@ pub(super) struct Routines<C> {
     rounds: Option<Changing<u32>>,
     /// How many rounds it did before that.
     seen: Changing<u32>,
-    /// Its machine code.
+    /// Its machine code, and whether it has been compiled, even if that wasn't
+    /// possible.
     code: Changing<usize>,
+    compiled: Changing<bool>,
     /// How often that code has left because of a loop that was new, and how often
     /// that may happen before it's compiled again.
     new: Changing<u32>,
@@ -183,6 +185,7 @@ impl<C: Cell> Routines<C> {
             rounds: rounds.map(Changing::new),
             seen: Changing::new(0),
             code: Changing::new(0),
+            compiled: Changing::new(false),
             new: Changing::new(0),
             limit: Changing::new(rounds.map_or(0, |rounds| 1.max(rounds / 32))),
             state: Changing::new(State::New),
@@ -201,9 +204,43 @@ impl<C: Cell> Routines<C> {
         }
     }
 
+    /// Compiles the loop, or rather the one around it if that goes around almost
+    /// as often and isn't much larger. It would be compiled soon as well, and
+    /// this one with it. That code begins with the next round there, so this loop
+    /// waits for as long again before it's compiled on its own.
+    fn compile_hot(&self, all: &[Self], shared: &mut Shared<C>) {
+        let mut chosen = self;
+        for outer in &all[self.nest.id + 1..] {
+            let (inside, around) = (&chosen.nest, &outer.nest);
+            if around.start > inside.start || around.end < inside.end {
+                continue;
+            }
+            // Its steps may still watch it, or it may have something better.
+            let ready = around.long
+                || outer.trials.get() == 0
+                    && matches!(outer.state.get(), State::Plain | State::Trying);
+            if around.end - around.start > LARGER * (inside.end - inside.start)
+                || outer.seen.get() < self.seen.get() / RARE
+                || outer.compiled.get()
+                || !ready
+            {
+                break;
+            }
+            chosen = outer;
+        }
+        chosen.compile(all, shared);
+        if !std::ptr::eq(chosen, self)
+            && let (Some(rounds), Some(next)) = (&self.rounds, &chosen.rounds)
+        {
+            rounds.set(self.seen.get());
+            next.set(1);
+        }
+    }
+
     /// Turns the loop into machine code, or settles for the best routine there
     /// is without it.
     fn compile(&self, all: &[Self], shared: &mut Shared<C>) {
+        self.compiled.set(true);
         let code = jit::compile(shared, all, self.nest.id);
         let plain = match code {
             Some(code) => {
@@ -246,8 +283,8 @@ impl<C: Cell> Routines<C> {
         {
             self.saw_round();
             rounds.set(rounds.get() - 1);
-            if rounds.get() == 0 {
-                self.compile(all, shared);
+            if rounds.get() == 0 && !self.compiled.get() {
+                self.compile_hot(all, shared);
             }
         }
         self.trials.get() == 0
@@ -371,8 +408,11 @@ impl<C: Cell> Routines<C> {
 /// look again.
 const TRIALS: u32 = 16;
 const REVIEW: u32 = 1024;
-/// A loop with this many times fewer rounds than the one around it is rare.
+/// A loop with this many times fewer rounds than another one is rare.
 const RARE: u32 = 8;
+/// How many times the steps of a loop the one around it can have to be compiled
+/// in its place.
+const LARGER: usize = 2;
 /// How many steps or rounds a run has to take on average to be worth it, first
 /// without and then with a JIT.
 const REMEMBER: [u32; 2] = [16, 64];
@@ -1154,7 +1194,9 @@ unsafe fn warm<C: Cell>(
             }
         }
         // It isn't done yet.
-        this.compile(all, shared);
+        if !this.compiled.get() {
+            this.compile_hot(all, shared);
+        }
         (this.plain.get())(nest, all, cells, len, at, shared)
     }
 }
