@@ -511,7 +511,7 @@ impl<'a> Program<'a> {
 
     /// What the loop that starts here does, if it's a transfer.
     pub(crate) fn transfer(&self, start: usize) -> Option<Cow<'_, Transfer>> {
-        let (end, adds) = match self.steps[start].action {
+        let (end, adds) = match self.original(start)?.action {
             Action::Transfer(index) => {
                 return Some(Cow::Borrowed(&self.transfers[index as usize]));
             }
