@@ -8,13 +8,20 @@
 #[path = "jit/arm64.rs"]
 mod arch;
 mod compiler;
+mod draft;
 mod memory;
 
+use std::ops::Range;
+
+use arch::{Assembler, Round};
 use compiler::{Compiler, Exit, Functions};
+use draft::Loop;
 use memory::Memory;
 
 use super::nest::{LEFT, Routines, Shared};
-use super::{Cell, Room};
+use super::{Cell, Place, Room, Stop, WARMUP};
+use crate::program::Program;
+use crate::program::nest::Nest;
 pub use compiler::Way;
 
 /// Whether loops can be compiled for this computer.
@@ -39,30 +46,375 @@ pub struct Jit {
 type Code<C> =
     unsafe extern "C" fn(*mut C, *mut C, *mut C, *mut Shared<C>, &'static Room) -> *mut C;
 
-/// Compiles a loop and returns the address of its code.
-pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize) -> Option<usize> {
-    let functions = Functions {
+/// The code of a [`Draft`] also gets the loops' counters and the address to go on
+/// from.
+type DraftCode<C> = unsafe extern "C" fn(
+    *mut C,
+    *mut C,
+    *mut C,
+    *mut Shared<C>,
+    &'static Room,
+    *mut i32,
+    usize,
+) -> End<C>;
+
+/// Where a draft ended.
+#[repr(C)]
+struct End<C> {
+    pointer: *mut C,
+    step: usize,
+}
+
+impl Jit {
+    /// Adds code and returns its address, if there's room.
+    fn add(&mut self, code: &[u32]) -> Option<usize> {
+        if self.memory.is_none() {
+            self.memory = Some(Memory::new()?);
+        }
+        self.memory.as_mut()?.add(code)
+    }
+}
+
+fn functions<C: Cell>() -> Functions {
+    Functions {
         far: far::<C> as *const () as usize,
         leave: leave::<C> as *const () as usize,
         run: run::<C> as *const () as usize,
         print: print::<C> as *const () as usize,
         read: read::<C> as *const () as usize,
-    };
+        round: round::<C> as *const () as usize,
+    }
+}
+
+/// A cell's size in bytes, as a power of 2.
+fn scale<C>() -> u32 {
+    size_of::<C>().trailing_zeros()
+}
+
+/// Compiles a loop and returns the address of its code.
+pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize) -> Option<usize> {
     let way = |nest: usize, outer: Option<usize>| match outer {
         Some(outer) => all[nest].way(&all[outer]),
         None => Way::Compile,
     };
-    let scale = size_of::<C>().trailing_zeros();
-    let compiler = Compiler::new(shared.program, &way, functions, scale);
+    let compiler = Compiler::new(shared.program, &way, functions::<C>(), scale::<C>());
     let jit = &mut shared.learned.jit;
     let (code, exits) = compiler.compile(nest, jit.exits.len())?;
-    if jit.memory.is_none() {
-        jit.memory = Some(Memory::new()?);
-    }
-    let address = jit.memory.as_mut()?.add(code.code())?;
+    let address = jit.add(code.code())?;
     jit.exits.extend(exits.into_iter().map(|exit| (exit, nest)));
     Some(address)
 }
+
+/// A whole program as machine code that does one step after the other. Loops
+/// that turn out to be worth more run with their routines.
+pub struct Draft {
+    code: usize,
+    /// Where it can be entered, by step.
+    places: Vec<u32>,
+    /// The part that calls such a routine.
+    round: usize,
+    loops: Vec<draft::Loop>,
+    counts: Vec<Count>,
+    /// How many more rounds each loop goes before somebody looks at it again.
+    counters: Vec<i32>,
+}
+
+/// How often a loop has gone around.
+#[derive(Clone, Copy)]
+struct Count {
+    /// Until its counter was set for the last time.
+    before: u64,
+    /// And to what.
+    set: i32,
+    /// Whether it runs with its routine.
+    linked: bool,
+    /// Where the pointer was when its counter was over for the last time.
+    pointer: Option<usize>,
+}
+
+/// A loop that's worth more than a draft.
+pub struct Chosen {
+    /// Its first and last step.
+    pub start: usize,
+    pub end: usize,
+    /// This loop and those in it, by number.
+    pub loops: Range<usize>,
+    /// Whether its rounds may repeat.
+    pub repeats: bool,
+}
+
+/// What a loop has done in a draft.
+pub struct Seen {
+    /// Its first step.
+    pub start: usize,
+    /// The loop around it, by its place among all that were asked for.
+    pub outer: Option<usize>,
+    pub rounds: u64,
+    /// How often the loop around it has gone around, so it ran at most as often.
+    pub runs: u64,
+    /// How many steps ran in it and in the loops in it.
+    pub steps: u64,
+}
+
+/// What a draft needs before it can go on.
+pub enum Ran {
+    /// The program has ended.
+    Done,
+    /// The next steps have to run without it.
+    Steps(Place),
+    /// A loop's counter is over.
+    Over(Place),
+}
+
+impl Draft {
+    pub fn new<C: Cell>(shared: &mut Shared<C>) -> Option<Self> {
+        let draft = draft::Draft::new(shared.program, &functions::<C>(), scale::<C>())?;
+        let code = shared.learned.jit.add(draft.code.code())?;
+        let mut new = Self {
+            code,
+            places: draft.places,
+            round: draft.round,
+            counts: Vec::with_capacity(draft.loops.len()),
+            counters: Vec::with_capacity(draft.loops.len()),
+            loops: draft.loops,
+        };
+        // How many steps a round takes if each loop goes around a few times.
+        let mut steps: Vec<u64> = new.loops.iter().map(|l| l.steps.into()).collect();
+        for index in (0..steps.len()).rev() {
+            if let Some(outer) = new.loops[index].outer {
+                // There can be hundreds of loops around each other.
+                steps[outer] = steps[outer].saturating_add(steps[index].saturating_mul(4));
+            }
+        }
+        for (index, steps) in steps.into_iter().enumerate() {
+            let rounds = new.worth(index, shared.program) / steps + 1;
+            let set = rounds.min(i32::MAX as u64) as i32;
+            new.counts.push(Count {
+                before: 0,
+                set,
+                linked: false,
+                pointer: None,
+            });
+            new.counters.push(set);
+        }
+        Some(new)
+    }
+
+    /// How many steps a loop has to run before it's worth more than a draft.
+    fn worth(&self, index: usize, program: &Program) -> u64 {
+        let Loop { start, end, .. } = self.loops[index];
+        worth(start, end, program)
+    }
+
+    /// How many rounds a loop has run without its routine.
+    fn rounds(&self, index: usize) -> u64 {
+        let Count { before, set, .. } = self.counts[index];
+        before + set.wrapping_sub(self.counters[index]) as u32 as u64
+    }
+
+    /// How many steps ran in these loops, without the ones with a routine.
+    fn steps(&self, mut loops: Range<usize>) -> u64 {
+        let mut steps = 0;
+        while let Some(index) = loops.next() {
+            if self.counts[index].linked {
+                loops.start = self.loops[index].next;
+            } else {
+                steps += self.rounds(index) * u64::from(self.loops[index].steps);
+            }
+        }
+        steps
+    }
+
+    /// The loop that's worth more than a draft now that the counter of the one
+    /// that starts here is over: that one, or one around it.
+    pub fn choose(&mut self, start: usize, pointer: usize, program: &Program) -> Option<Chosen> {
+        let first = self.loops.binary_search_by_key(&start, |l| l.start).ok()?;
+        if self.counts[first].linked {
+            // It has been, but nothing else can run it.
+            self.set_counter(first, u64::MAX);
+            return None;
+        }
+        let mut inside = first..self.loops[first].next;
+        let mut steps = self.steps(inside.clone());
+        let (rounds, worth) = (self.rounds(first), self.worth(first, program));
+        // Look again after as many more rounds as it takes at this speed.
+        let more = rounds.saturating_mul(worth.saturating_sub(steps)) / steps.max(1);
+        self.set_counter(first, rounds.max(more).saturating_add(1));
+        if steps < worth {
+            return None;
+        }
+        let mut repeats = false;
+        if self.may_repeat(first, steps) {
+            let before = self.counts[first].pointer.replace(pointer);
+            repeats = before == Some(pointer);
+            if before.is_none() {
+                self.set_counter(first, 1);
+                return None;
+            }
+            if repeats && rounds < WARMUP {
+                self.set_counter(first, WARMUP - rounds);
+                return None;
+            }
+        }
+        let mut chosen = first;
+        while let Some(outer) = self.loops[chosen].outer
+            && !self.counts[outer].linked
+        {
+            let around = outer..self.loops[outer].next;
+            steps += self.steps(around.start..inside.start) + self.steps(inside.end..around.end);
+            if steps < self.worth(outer, program) || self.may_repeat(outer, steps) {
+                break;
+            }
+            (chosen, inside) = (outer, around);
+        }
+        self.counts[chosen].linked = true;
+        let Loop { start, end, .. } = self.loops[chosen];
+        Some(Chosen {
+            start,
+            end,
+            loops: inside,
+            repeats,
+        })
+    }
+
+    /// Whether a loop that ran this many steps may do the same again and again.
+    /// One inside another starts often and rarely runs for long, and to find out
+    /// takes too much time if the rounds are long.
+    fn may_repeat(&self, index: usize, steps: u64) -> bool {
+        let Loop { outer, io, .. } = self.loops[index];
+        outer.is_none() && !io && steps < SHORT * self.rounds(index)
+    }
+
+    fn set_counter(&mut self, index: usize, rounds: u64) {
+        let set = rounds.min(i32::MAX as u64) as i32;
+        self.counts[index].before = self.rounds(index);
+        self.counts[index].set = set;
+        self.counters[index] = set;
+    }
+
+    /// What these loops have done. The first one is around all others.
+    pub fn seen(&self, loops: Range<usize>) -> Vec<Seen> {
+        let first = loops.start;
+        let mut seen: Vec<_> = loops
+            .map(|index| {
+                let outer = self.loops[index].outer;
+                Seen {
+                    start: self.loops[index].start,
+                    outer: outer.and_then(|outer| outer.checked_sub(first)),
+                    rounds: self.rounds(index),
+                    runs: outer.map_or(1, |outer| self.rounds(outer)),
+                    steps: self.rounds(index) * u64::from(self.loops[index].steps),
+                }
+            })
+            .collect();
+        for index in (1..seen.len()).rev() {
+            if let Some(outer) = seen[index].outer {
+                seen[outer].steps += seen[index].steps;
+            }
+        }
+        seen
+    }
+
+    /// Lets a loop run with its routine from its next round on.
+    pub fn link<C: Cell>(&mut self, nest: &Nest, jit: &mut Jit) {
+        let Some(memory) = &mut jit.memory else {
+            return;
+        };
+        let round = self.places[nest.start + 1] as usize;
+        let address = self.code + size_of::<u32>() * round;
+        let round = Round {
+            start: round,
+            // SAFETY: the code is still there.
+            first: unsafe { *(address as *const u32) },
+            after: self.places[nest.end + 1] as usize,
+        };
+        let start = (memory.next() - self.code) / size_of::<u32>();
+        let mut code = Assembler::after(scale::<C>(), start);
+        let jump = code.call_at_round(nest.id as u32, self.round, round);
+        if !code.failed && memory.add(code.code()).is_some() {
+            memory.replace(address, jump);
+        }
+    }
+
+    /// Goes on from a place until that's not possible any more.
+    pub fn run<C: Cell>(
+        &mut self,
+        all: &[Routines<C>],
+        cells: &mut [C],
+        place: Place,
+        shared: &mut Shared<C>,
+    ) -> Result<Ran, Stop> {
+        let entry = self.places[place.step];
+        if entry == draft::NOWHERE {
+            return Ok(Ran::Steps(place));
+        }
+        let len = cells.len();
+        let cells = cells.as_mut_ptr();
+        shared.tape = (cells, len);
+        shared.all = all;
+        // SAFETY: the pointer is on the tape, and the code keeps to that and
+        // its margins.
+        let end = unsafe {
+            let code = std::mem::transmute::<usize, DraftCode<C>>(self.code);
+            let (first, end) = (cells, cells.add(len));
+            let entry = self.code + size_of::<u32>() * entry as usize;
+            let room = shared.io.room;
+            let counters = self.counters.as_mut_ptr();
+            code(
+                cells.add(place.pointer),
+                first,
+                end,
+                shared,
+                room,
+                counters,
+                entry,
+            )
+        };
+        if let Some(stop) = shared.io.stop.take() {
+            return Err(stop);
+        }
+        let (pointer, step) = if end.step == draft::ELSEWHERE as usize {
+            (shared.pointer, shared.step)
+        } else {
+            (self::place(end.pointer, cells) as usize, end.step)
+        };
+        let over = draft::OVER as usize;
+        Ok(if step & over != 0 {
+            Ran::Over(Place {
+                pointer,
+                step: step - over,
+                ..place
+            })
+        } else if step + 1 == self.places.len() {
+            Ran::Done
+        } else {
+            Ran::Steps(Place {
+                pointer,
+                step,
+                ..place
+            })
+        })
+    }
+}
+
+/// How many steps make it worth it to compile a loop.
+fn worth(start: usize, end: usize, program: &Program) -> u64 {
+    (end - start + SMALLEST) as u64 * u64::from(program.patience.worth)
+}
+
+/// How often the code of a loop can leave for one that's new before it's worth
+/// it to compile it again.
+pub fn exits(nest: &Nest, program: &Program) -> u32 {
+    (worth(nest.start, nest.end, program) / EXIT + 1).min(u32::MAX.into()) as u32
+}
+
+/// How many steps take as long as to leave the code.
+const EXIT: u64 = 1024;
+/// How many steps even the smallest loop counts as if it's compiled.
+const SMALLEST: usize = 32;
+/// How many steps the rounds of a loop can have on average to look whether they
+/// repeat.
+const SHORT: u64 = 64;
 
 /// Runs a compiled loop, which begins with a cell that isn't 0.
 ///
@@ -129,6 +481,23 @@ unsafe extern "C" fn run<C: Cell>(shared: *mut Shared<C>, pointer: *mut C, nest:
             std::ptr::null_mut()
         } else {
             cells.add(at)
+        }
+    }
+}
+
+/// Runs what's left of a loop whose cell isn't 0. Returns 1 if the draft has to
+/// run the next round, and nothing if the steps have to take over.
+unsafe extern "C" fn round<C: Cell>(shared: *mut Shared<C>, pointer: *mut C, nest: u32) -> *mut C {
+    // SAFETY: as for `run`, this time thanks to `Draft::run`.
+    unsafe {
+        let shared = &mut *shared;
+        let (all, (cells, len)) = (&*shared.all, shared.tape);
+        let at = place(pointer, cells) as usize;
+        let tape = std::slice::from_raw_parts_mut(cells, len);
+        match all[nest as usize].round(all, tape, at, shared) {
+            None => std::ptr::without_provenance_mut(1),
+            Some(LEFT) => std::ptr::null_mut(),
+            Some(at) => cells.add(at),
         }
     }
 }

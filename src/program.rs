@@ -12,6 +12,11 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
+// Some of it is only for the JIT.
+#[cfg_attr(
+    not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))),
+    allow(dead_code)
+)]
 pub(crate) mod nest;
 use nest::{Block, Nest, Starts};
 
@@ -58,8 +63,6 @@ pub enum Action {
     Round(u32),
     /// Add, then do the same as [`Action::Round`] in one step.
     AddRound { nest: u32, amount: u32, shift: i16 },
-    /// `]` of a loop that runs by its steps until it's compiled as a whole.
-    Again(u32),
     /// The first of several steps that run as one.
     Block(u32),
     /// `]`: unless the cell is 0, continue after the `[` at this index.
@@ -226,10 +229,11 @@ impl fmt::Display for Location {
 /// How many consecutive cells a local loop may use.
 pub(crate) const LOCAL_CELLS: usize = 8;
 
-/// How long to wait before working out loops.
+/// How long to wait before working out loops, without a JIT and with one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Patience {
-    /// How many steps to run, about, before looking where the program is.
+    /// How many steps to run, about, before looking where the program is. With 0
+    /// all loops are worked out at once.
     pub steps: u32,
     /// How many steps to run for each one there is to work out. It takes about
     /// as long to work a step out as to run it this many times.
@@ -237,8 +241,12 @@ pub struct Patience {
     /// How many more steps to count than there are. Working out even the
     /// smallest loop takes a while, because that code has to be loaded first.
     pub extra: u32,
-    /// How many times a loop has to go around before it's compiled.
-    pub rounds: u32,
+    /// How many steps to run before all of them become simple machine code, on
+    /// top of as many as there are. With 0 they do at once.
+    pub draft: u32,
+    /// How many steps of that code a loop has to run for each one in it before
+    /// it's compiled.
+    pub worth: u32,
 }
 
 impl Default for Patience {
@@ -247,7 +255,8 @@ impl Default for Patience {
             steps: 1024,
             times: 4,
             extra: 4096,
-            rounds: 256,
+            draft: 1024,
+            worth: 200,
         }
     }
 }
@@ -280,9 +289,6 @@ pub struct Program<'a> {
     /// How many steps ran.
     ran: u64,
     worked_out: bool,
-    /// Whether the machine can also deal with loops that are too much for one
-    /// routine.
-    pub(crate) whole: bool,
 }
 
 /// Where each step starts in the source, if somebody wants to know.
@@ -598,18 +604,16 @@ impl<'a> Program<'a> {
         let regions = std::mem::take(&mut self.regions);
         let mut starts = Starts::new(0..self.steps.len());
         for (index, nest) in self.nests.iter().enumerate() {
-            if !nest.long {
-                starts.set(nest.start, index);
-            }
+            starts.set(nest.start, index);
         }
         let mut nests = std::mem::take(&mut self.nests);
         // Inner loops first, and none that are in a region.
         let mut before = self.steps.len();
         for region in regions.iter().rev() {
-            nest::find(self, &mut nests, &mut starts, region.end + 1..before);
+            nest::find(self, &mut nests, &mut starts, region.end + 1..before, false);
             before = region.start;
         }
-        nest::find(self, &mut nests, &mut starts, 0..before);
+        nest::find(self, &mut nests, &mut starts, 0..before, false);
         for nest in &mut nests[known..] {
             // Only a loop without I/O can repeat itself.
             nest.repeats = false;
@@ -623,6 +627,43 @@ impl<'a> Program<'a> {
         }
     }
 
+    /// Works out a loop and those in it for the JIT, except for the ones that have
+    /// been before. The loop's rounds may repeat.
+    pub(crate) fn work_out_loop(&mut self, start: usize, end: usize, repeats: bool) {
+        let known = self.nests.len();
+        let mut nests = std::mem::take(&mut self.nests);
+        let mut starts = Starts::new(start..end);
+        for (i, step) in self.steps.iter().enumerate().take(end).skip(start) {
+            if let Action::Nest(index) = step.action
+                && !nests[index as usize].long
+            {
+                starts.set(i, index as usize);
+            }
+        }
+        nest::find(self, &mut nests, &mut starts, start..end, true);
+        for (i, nest) in nests.iter_mut().enumerate().skip(known) {
+            nest.repeats &= repeats && nest.start == start;
+            self.steps[nest.start].action = Action::Nest(index(i));
+            self.after.push(nest.end + 1);
+        }
+        self.nests = nests;
+        if repeats {
+            self.watch(start, end);
+        }
+    }
+
+    /// Lets the end of a loop look out for rounds that repeat.
+    fn watch(&mut self, start: usize, end: usize) {
+        self.steps[end].action = Action::Repeat {
+            start: index(start),
+            nest: u32::MAX,
+        };
+        // Its `]` has to have its turn.
+        if let Action::AddClose { amount, .. } = self.steps[end - 1].action {
+            self.steps[end - 1].action = Action::Add(amount);
+        }
+    }
+
     /// Works out a loop without I/O and all loops in it.
     fn work_out_region(&mut self, region: usize) {
         let region = &mut self.regions[region];
@@ -633,21 +674,14 @@ impl<'a> Program<'a> {
         let known = self.nests.len();
         let mut nests = std::mem::take(&mut self.nests);
         let mut starts = Starts::new(start..end);
-        nest::find(self, &mut nests, &mut starts, start..end);
+        nest::find(self, &mut nests, &mut starts, start..end, false);
         for nest in &mut nests[known..] {
             // A loop inside another starts often and rarely runs for long.
             nest.repeats &= alone && nest.start == start;
         }
         starts.retain(|index| !nests[index].repeats);
         let blocks = self.find_blocks(&nests, &starts, start..end, &[], end);
-        self.steps[end].action = Action::Repeat {
-            start: index(start),
-            nest: u32::MAX,
-        };
-        // Its `]` has to have its turn.
-        if let Action::AddClose { amount, .. } = self.steps[end - 1].action {
-            self.steps[end - 1].action = Action::Add(amount);
-        }
+        self.watch(start, end);
         self.install(nests, known, blocks);
     }
 
@@ -741,18 +775,13 @@ impl<'a> Program<'a> {
             self.steps[nest.start].action = Action::Nest(id);
             match &mut self.steps[nest.end].action {
                 Action::Repeat { nest: watched, .. } if nest.repeats => *watched = id,
-                action if nest.long => *action = Action::Again(id),
                 action => *action = Action::Round(id),
             }
             if let Action::AddClose { amount, shift, .. } = self.steps[nest.end - 1].action {
-                self.steps[nest.end - 1].action = if nest.long {
-                    Action::Add(amount)
-                } else {
-                    Action::AddRound {
-                        nest: id,
-                        amount,
-                        shift,
-                    }
+                self.steps[nest.end - 1].action = Action::AddRound {
+                    nest: id,
+                    amount,
+                    shift,
                 };
             }
             self.after.push(nest.end + 1);
@@ -772,7 +801,7 @@ impl<'a> Program<'a> {
     fn end_with_outer(&mut self, nest: usize) {
         let after = self.after[nest];
         if let Some(&Step { by: 0, action }) = self.steps.get(after)
-            && let Action::Round(outer) | Action::Again(outer) = action
+            && let Action::Round(outer) = action
         {
             self.after[nest] = self.after[outer as usize];
         }

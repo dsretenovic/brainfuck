@@ -918,12 +918,13 @@ fn fills(changes: &[(Kind, Item)]) -> bool {
 }
 
 /// Finds the loops starting at these steps that can run as a nest, inner ones
-/// first.
+/// first. That can be all of them, even those that are too much for one routine.
 pub(super) fn find(
     program: &Program,
     nests: &mut Vec<Nest>,
     by_start: &mut Starts,
     steps: Range<usize>,
+    all: bool,
 ) {
     let mut b = Builder::default();
     for start in steps.rev() {
@@ -934,7 +935,7 @@ pub(super) fn find(
                     by_start.set(start, nests.len());
                     nest
                 }
-                None if program.whole => Nest::long(start, end),
+                None if all => Nest::long(start, end),
                 None => continue,
             };
             nest.id = nests.len();

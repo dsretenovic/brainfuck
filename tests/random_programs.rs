@@ -151,7 +151,8 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
         steps: 0,
         times: 0,
         extra: 0,
-        rounds: 0,
+        draft: 0,
+        worth: 0,
     };
     let every_jump = Patience {
         steps: 1,
@@ -163,20 +164,19 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
         times: (source.len() % 3) as u32,
         ..at_once
     };
-    // Compile loops before their first round, when nothing is known about the
-    // loops in them, or after a few.
-    let few = 1 + (source.len() % 5) as u32;
-    let after_a_few = |patience| Patience {
-        rounds: few,
-        ..patience
+    // Compile loops right after their first round, when little is known about the
+    // loops in them, or once they've run for a while.
+    let later = Patience {
+        draft: 1 + (source.len() % 7) as u32,
+        worth: [2, 16, 64, 200][(source.len() + input.len()) % 4],
+        ..at_once
     };
     for (source, patience, jit) in [
         (source, at_once, false),
         (&longer, every_jump, false),
         (source, on_the_way, false),
         (source, at_once, true),
-        (source, after_a_few(at_once), true),
-        (&longer, after_a_few(every_jump), true),
+        (source, later, true),
     ] {
         let settings = &Settings { jit, ..*settings };
         let mut program = Program::parse(source).unwrap();
@@ -206,6 +206,38 @@ fn a_routine_can_hand_over_to_a_block_at_the_edge_of_the_tape() {
     let source = [&[b'>'; 12_000][..], b"+>+<[>[<]+>+>+<<]"].concat();
     let ending = compare(&source, b"", &Settings::default(), 10_000_000);
     assert_eq!(ending, Some(Ending::BeforeTape(12_007)));
+}
+
+/// The engine looks at only so many commands at once.
+#[test]
+fn a_long_way_without_loops_ends_where_the_tape_does() {
+    for size in [10, 1_023, 1_024, 1_025, 5_000] {
+        let settings = &Settings {
+            tape: NonZeroUsize::new(size).unwrap(),
+            ..Settings::default()
+        };
+        let there = [&b",>".repeat(4_000)[..], &b"<.".repeat(4_000)].concat();
+        let ending = compare(&there, b"input", settings, 100_000);
+        let expected = if size > 4_000 {
+            Ending::Finished
+        } else {
+            Ending::AfterTape(2 * size - 1)
+        };
+        assert_eq!(ending, Some(expected));
+    }
+}
+
+/// Loops around this many commands take jumps that are too long for one
+/// instruction.
+#[test]
+fn large_programs_do_the_same_as_their_commands() {
+    let (mut random, _) = start(0x6c61_7267_6521_2121);
+    for _ in 0..3 {
+        let mut source = b">".repeat(10);
+        random.large(1, &mut source);
+        let ending = compare(&source, b"", &Settings::default(), 100_000_000);
+        assert_eq!(ending, Some(Ending::Finished));
+    }
 }
 
 /// A small random number generator (xorshift64*), so runs can be repeated.
@@ -308,7 +340,8 @@ impl Random {
                     b"[-<<+]",
                 ])),
                 7 => {
-                    let by = self.pick(&[-9, -4, -3, -2, -1, 1, 2, 3, 4, 5, 9]);
+                    let far = self.pick(&[-70, 70, 300]);
+                    let by = self.pick(&[-9, -4, -3, -2, -1, 1, 2, 3, 4, 5, 9, far]);
                     source.push(b'[');
                     if self.below(4) == 0 {
                         source.push(self.pick(b"+-"));
@@ -327,6 +360,37 @@ impl Random {
         if self.below(8) > 0 {
             self.shift(stride - distance, source);
         }
+        source.push(b']');
+    }
+
+    /// A loop that changes more cells than a processor has registers.
+    fn wide_loop(&mut self, depth: usize, source: &mut Vec<u8>) {
+        source.extend_from_slice(b"[-");
+        let (most, cells) = self.pick(&[(8, 30), (30, 30), (90, 30), (90, 70)]);
+        let mut at = 0;
+        for _ in 0..1 + self.below(most) {
+            let to = 1 + self.below(cells) as isize;
+            self.shift(to - at, source);
+            at = to;
+            match self.below(9) {
+                0..=3 => self.repeat(b"+-", source),
+                4 => source.extend_from_slice(b"[-]"),
+                5 => source.extend_from_slice(b"[-]+"),
+                6 if self.below(4) == 0 => source.push(b'.'),
+                7 if depth > 0 && self.below(8) == 0 => self.wide_loop(depth - 1, source),
+                _ => {
+                    let other = 1 + self.below(cells) as isize - at;
+                    if other != 0 {
+                        source.extend_from_slice(b"[-");
+                        self.shift(other, source);
+                        self.repeat(b"++-", source);
+                        self.shift(-other, source);
+                        source.push(b']');
+                    }
+                }
+            }
+        }
+        self.shift(-at, source);
         source.push(b']');
     }
 
@@ -385,7 +449,8 @@ impl Random {
     /// Searches back and forth along a row of cells, with changes in between,
     /// often in a loop that ends where it began.
     fn row(&mut self, source: &mut Vec<u8>) {
-        let stride = self.pick(&[-9, -3, -2, -1, 1, 2, 3, 4, 9]);
+        let far = self.pick(&[-70, 70]);
+        let stride = self.pick(&[-9, -3, -2, -1, 1, 2, 3, 4, 9, far]);
         let looped = self.below(3) > 0;
         if looped {
             source.push(b'[');
@@ -470,6 +535,11 @@ impl Random {
             let count = self.pick(&[&b"-"[..], b"-", b"-", b"+", b"---", b"+++++", b"--"]);
             let first = looped && self.below(2) == 0;
             if looped {
+                if self.below(4) == 0 {
+                    // It's clear how many rounds there are.
+                    source.extend_from_slice(b"[-]");
+                    source.extend(std::iter::repeat_n(b'+', 1 + self.below(4)));
+                }
                 source.push(b'[');
                 if first {
                     source.extend(count);
@@ -501,6 +571,34 @@ impl Random {
         }
     }
 
+    /// Loops around thousands of changes, with up to two rounds each.
+    fn large(&mut self, depth: usize, source: &mut Vec<u8>) {
+        // The changes don't reach the cells that count the rounds.
+        let counter = 10 * (depth as isize + 1);
+        for _ in 0..3 {
+            self.shift(counter, source);
+            source.extend(b"[-]");
+            source.extend(std::iter::repeat_n(b'+', self.below(3)));
+            source.push(b'[');
+            self.shift(-counter, source);
+            for _ in 0..if depth > 0 { 1 } else { 9_000 } {
+                match self.below(8) {
+                    _ if depth > 0 => self.large(depth - 1, source),
+                    0 => source.extend_from_slice(self.pick(&[&b"."[..], b"[-]++[>.<-]"])),
+                    1 => {
+                        source.push(b'[');
+                        self.changes(1, source);
+                        source.extend_from_slice(b"[-]]");
+                    }
+                    _ => self.changes(1, source),
+                }
+            }
+            self.shift(counter, source);
+            source.extend_from_slice(b"-]");
+            self.shift(-counter, source);
+        }
+    }
+
     fn commands(&mut self, depth: usize, source: &mut Vec<u8>) {
         for _ in 0..1 + self.below(8) {
             match self.below(12) {
@@ -528,9 +626,9 @@ impl Random {
 
 #[test]
 fn shortcuts_change_nothing_about_random_programs() {
-    let mut random = Random(0x6272_6169_6e66_7563);
+    let (mut random, programs) = start(0x6272_6169_6e66_7563);
     let (mut compared, mut stopped) = (0, 0);
-    for _ in 0..PROGRAMS {
+    for _ in 0..programs {
         let settings = Settings {
             cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
             eof: random.pick(&[Eof::Zero, Eof::MinusOne, Eof::Unchanged]),
@@ -553,9 +651,9 @@ fn shortcuts_change_nothing_about_random_programs() {
         stopped += usize::from(ending != Ending::Finished);
     }
     // Otherwise the comparison would say little.
-    assert!(compared > PROGRAMS / 2, "only {compared} programs ended");
-    assert!(stopped > PROGRAMS / 20, "only {stopped} left the tape");
-    assert!(compared - stopped > PROGRAMS / 5, "{stopped} left the tape");
+    assert!(compared > programs / 2, "only {compared} programs ended");
+    assert!(stopped > programs / 20, "only {stopped} left the tape");
+    assert!(compared - stopped > programs / 5, "{stopped} left the tape");
     println!("{compared} programs ended, {stopped} of them by leaving the tape");
 }
 
@@ -630,6 +728,13 @@ fn small_loops_run_in_one_go_like_their_commands() {
 }
 
 #[test]
+fn loops_over_many_cells_change_all_of_them() {
+    compare_pieces(0x7769_6465_6c6f_6f70, |random, source| {
+        random.wide_loop(1, source);
+    });
+}
+
+#[test]
 fn searches_along_a_row_find_the_same_cells_with_every_shortcut() {
     compare_pieces(0x726f_7773_6f66_6365, |random, source| random.row(source));
 }
@@ -691,6 +796,9 @@ fn loops_with_a_catch_run_like_their_commands() {
         b"[<[<]<+>>>>>[<]<+>[<<<]<+><]",
         // Digits, counted level by level.
         b"[->+<[->+<[->+<[-]>>+<<]]]",
+        b"+[->+<[->+<[->+<[-]>>+<<]]]",
+        b"[-]+++++[->+<[->+<[->+<[-]>>+<<]]]",
+        b"[-]++[->+<[->+<[->+<[-]>>+<<]]]",
         b"[->+<[->+<[->+<[>[>]+[<]>[-]<]]]]",
         b"[->+>-<<[->+>-<<[->+>-<<[[-]>>[>]<[-]<[<]]]]]",
     ];
@@ -704,15 +812,15 @@ fn loops_with_a_catch_run_like_their_commands() {
 #[test]
 fn loops_that_run_often_are_remembered_correctly() {
     let (mut random, programs) = start(0x6d65_6d6f_7279_2121);
-    // Each of these runs its loop a hundred times.
-    let programs = programs / 20;
+    // Each of these runs its loop a hundred times or more.
+    let programs = programs / 50;
     let mut compared = 0;
     for _ in 0..programs {
         // The cells are next to each other or further apart.
         let spread = random.pick(&[1, 1, 3]);
         let settings = Settings {
             cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
-            tape: NonZeroUsize::new(random.pick(&[17, 18, 20, 40])).unwrap(),
+            tape: NonZeroUsize::new(random.pick(&[8, 17, 18, 20, 40])).unwrap(),
             ..Settings::default()
         };
         // Each round reads the values of five cells, runs the loop on them and
@@ -720,23 +828,29 @@ fn loops_that_run_often_are_remembered_correctly() {
         // cells some that differ only in their higher bits.
         let (next, back) = (">".repeat(spread), "<".repeat(5 * spread));
         let mut source = b",[".to_vec();
-        source.extend(format!("{next},").repeat(5).bytes());
+        source.extend(format!("{next}[-],").repeat(5).bytes());
         source.extend_from_slice(random.pick(&[&b""[..], b">[-]<[->++<]>[-<+>]<"]));
         source.extend(format!("{back}{next}").bytes());
         random.counted_loop(spread as isize, &mut source);
         source.extend(format!(".{next}").repeat(4).bytes());
         // The last cell also shows whether there's anything in its higher bits.
-        source.extend(format!(".[[-]+.-]{back}-]").bytes());
-        // Few different values, so they come together again.
-        let rounds = 100;
+        source.extend(format!(".[[-]+.-]{back},]").bytes());
+        // Few different values, so they come together again, or so many that they
+        // hardly ever do. Sometimes that changes on the way.
+        let rounds = random.pick(&[100, 200, 400, 2_000]);
         let values: Vec<[u8; 2]> = (0..5)
             .map(|_| random.pick(&[[0, 1], [0, 128], [3, 3], [7, 7], [2, 7], [9, 200]]))
             .collect();
-        let mut input = vec![rounds];
-        for _ in 0..rounds {
-            input.extend(values.iter().map(|&choices| random.pick(&choices)));
+        let few = random.pick(&[0, rounds / 4, rounds / 2, rounds, rounds]);
+        let mut input = Vec::new();
+        for round in 0..rounds {
+            input.push(1);
+            input.extend(values.iter().map(|choices| match round < few {
+                true => random.pick(choices),
+                false => random.below(60) as u8,
+            }));
         }
-        compared += usize::from(compare(&source, &input, &settings, 300_000).is_some());
+        compared += usize::from(compare(&source, &input, &settings, 2_000_000).is_some());
     }
     assert!(compared > programs / 2, "only {compared} programs ended");
 }
@@ -834,6 +948,98 @@ fn repeated_loops_match_after_thousands_of_back_jumps() {
         let left = "<".repeat(right.len());
         let source = format!("++[>{amount}[--{right}++{left}]{right}.[-]{left}<-]");
         assert!(compare(source.as_bytes(), &[], &settings, 2_000_000).is_some());
+    }
+}
+
+/// Whether many of its rounds take the same way decides how such a loop runs,
+/// and that can change after a thousand times.
+#[test]
+fn searches_that_run_often_end_at_the_same_cells() {
+    let mut random = Random(0x7365_6172_6368_6573);
+    for most in [1, 2, 3, 9] {
+        let input: Vec<u8> = (0..1_500)
+            .flat_map(|_| [1, random.below(most + 1) as u8])
+            .collect();
+        for source in [
+            &b">>>>+>+>+<<<<<<,[>>,[->>[>]<+<[<]<]>>>>.<<<<<<,]"[..],
+            b">>>>+>+>+<<<<<<,[>>,[->>[>]<+<<+<[<]<]>>.>.>.<<<<<<,]",
+        ] {
+            let settings = Settings {
+                cell_size: random.pick(&[CellSize::Bits16, CellSize::Bits32]),
+                ..Settings::default()
+            };
+            let ending = compare(source, &input, &settings, 1_000_000);
+            assert_eq!(ending, Some(Ending::Finished));
+        }
+    }
+}
+
+/// This loop counts one cell down again and again, and another one each time that
+/// one is at 0. So the cells it works with are often the same as before.
+#[test]
+fn rounds_that_come_again_are_skipped_correctly() {
+    let mut random = Random(0x726f_756e_6473_2121);
+    for _ in 0..16 {
+        let settings = Settings {
+            cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+            tape: NonZeroUsize::new(random.pick(&[8, 34, 100])).unwrap(),
+            ..Settings::default()
+        };
+        let (often, seldom) = random.pick(&[(255, 40), (200, 60), (50, 200), (9, 1_200)]);
+        let seldom = seldom + random.below(9);
+        let seldom = match settings.cell_size {
+            CellSize::Bits8 => seldom.min(255),
+            _ => seldom,
+        };
+        let (more, most) = ("+".repeat(often), "+".repeat(seldom));
+        // From the left: a 0, a 1, the two counters with a 1 in between, which
+        // ends the loop, and a cell that says whether the first counter is at 0.
+        let source = format!(
+            ">+>{most}>+>{more}<\
+             [>->[-]+>[-]<<[>-]>[>]<[-<{more}<<-[<-]<[<]>[->>-<<]+>>>>]<<]\
+             <<<.>.>.>.>.>."
+        );
+        let ending = compare(source.as_bytes(), &[], &settings, 3_000_000);
+        assert_eq!(ending, Some(Ending::Finished));
+    }
+}
+
+/// The engine only looks at the end of the tape after a few steps of a search,
+/// so there's a limit to how long those can be.
+#[test]
+fn searches_can_take_very_long_steps() {
+    let mut random = Random(0x6c6f_6e67_7374_6570);
+    for step in [4_095, 4_096, 4_097, 7_000] {
+        for change in ["", "+", "-"] {
+            let settings = Settings {
+                cell_size: random.pick(&[CellSize::Bits8, CellSize::Bits16, CellSize::Bits32]),
+                tape: NonZeroUsize::new(30_000).unwrap(),
+                ..Settings::default()
+            };
+            let (right, left) = (">".repeat(step), "<".repeat(step));
+            // As many cells as there are, except for the first one, whose
+            // neighbor counts how often to go there and back.
+            let count = (settings.tape.get() - 1) / step;
+            let row = format!("{right}{}", "+".repeat(50)).repeat(count);
+            let source = format!(
+                ">+++++<{row}[{left}]\
+                 >[<{right}[{change}{right}<{right}>{left}]{left}.[{left}]>-]"
+            );
+            // The search to the right only ends beyond the tape.
+            let ending = compare(source.as_bytes(), &[], &settings, 1_000_000);
+            assert!(matches!(ending, Some(Ending::AfterTape(_))), "{ending:?}");
+            // This time, the last cell is 0.
+            let source = source.replace(&format!("[{left}]>["), &format!("[-]{left}[{left}]>["));
+            let source = source.replace(&format!("<{right}>{left}"), "");
+            let ending = compare(source.as_bytes(), &[], &settings, 1_000_000);
+            assert_eq!(ending, Some(Ending::Finished));
+            // Values that move along the way of a search, one after the other.
+            let source = format!(
+                ">+++++<{}[{left}]>[<{right}[{right}]{left}[>[-{right}+{left}]<{left}]>-]",
+                format!("{right}+>++++<").repeat(count - 1)
+            );
+            assert!(compare(source.as_bytes(), &[], &settings, 3_000_000).is_some());
+        }
     }
 }
 

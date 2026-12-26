@@ -49,6 +49,23 @@ impl Memory {
         })
     }
 
+    /// Where the next code will be.
+    pub fn next(&self) -> usize {
+        self.start.addr() + self.used
+    }
+
+    /// Replaces an instruction of some code that has been added.
+    pub fn replace(&mut self, address: usize, instruction: u32) {
+        let place = self.start.with_addr(address);
+        // SAFETY: as for `add`.
+        unsafe {
+            system::allow(self.start, WRITE);
+            place.cast::<u32>().write(instruction);
+            system::allow(self.start, RUN);
+            system::renew(place, size_of::<u32>());
+        }
+    }
+
     /// Adds code and returns where it is, if there's room.
     pub fn add(&mut self, code: &[u32]) -> Option<usize> {
         let size = size_of_val(code);

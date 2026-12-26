@@ -47,6 +47,7 @@ pub struct Functions {
     pub print: usize,
     /// Reads a byte.
     pub read: usize,
+    pub round: usize,
 }
 
 /// How the steps go on when compiled code leaves.
@@ -1935,18 +1936,11 @@ impl Compiler<'_> {
             inverse = inverse.wrapping_mul(2_u32.wrapping_sub(lap.step.wrapping_mul(inverse)));
         }
         let times = |plus: u32| plus.wrapping_mul(inverse).wrapping_neg();
-        match self.value(0, &[]) {
-            Known(value) => {
-                for Change { place, plus, .. } in lap.changes {
-                    self.code
-                        .change_place(place, None, value.wrapping_mul(times(plus)));
-                }
-            }
-            Held(value, _) => {
-                for Change { place, plus, .. } in lap.changes {
-                    self.code.change_place(place, Some(value), times(plus));
-                }
-            }
+        let Held(value, _) = self.value(0, &[]) else {
+            unreachable!("it has a register of its own")
+        };
+        for Change { place, plus, .. } in lap.changes {
+            self.code.change_place(place, value, times(plus));
         }
         self.code.store_number(0, 0);
         let jump = self.code.jump();

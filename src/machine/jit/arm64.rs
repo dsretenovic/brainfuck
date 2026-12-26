@@ -44,6 +44,9 @@ const END: u32 = 21;
 const SHARED: u32 = 22;
 /// The room for output.
 const ROOM: u32 = 23;
+/// Where the counters are, and where to go on after a function.
+const COUNTERS: u32 = 24;
+const RETURN: u32 = 25;
 /// Takes a value to a function, or back.
 const VALUE: u32 = 1;
 /// For values that are only needed for an instruction or two.
@@ -56,10 +59,14 @@ const EQUAL: u32 = 0;
 const DIFFERENT: u32 = 1;
 const AT_LEAST: u32 = 2;
 const LESS: u32 = 3;
+const NOT_POSITIVE: u32 = 13;
 
 /// How much of the stack the code needs, for the registers that belong to its
 /// caller.
 const FRAME: i32 = 96;
+
+/// How many instructions away a jump with a condition can lead.
+pub const REACH: usize = 1 << 18;
 
 /// A jump to a place that isn't known yet.
 #[derive(Clone, Copy, Debug)]
@@ -67,10 +74,20 @@ pub struct Jump(usize);
 
 pub struct Assembler {
     code: Vec<u32>,
+    /// The position of the first instruction, if there's other code before it.
+    start: usize,
     /// The size of a cell in bytes, as a power of 2.
     scale: u32,
     /// Whether a jump was too far for its instruction.
     pub failed: bool,
+}
+
+/// Where each round of a loop begins and with which instruction, and where the
+/// code goes on after the loop.
+pub struct Round {
+    pub start: usize,
+    pub first: u32,
+    pub after: usize,
 }
 
 /// The parts of a number that one instruction can add: 12 bits, and the 12
@@ -79,10 +96,24 @@ const PART: u32 = 0xfff;
 
 impl Assembler {
     pub fn new(scale: u32) -> Self {
+        Self::with_room(scale, 1024)
+    }
+
+    pub fn with_room(scale: u32, instructions: usize) -> Self {
         Self {
-            code: Vec::with_capacity(1024),
+            code: Vec::with_capacity(instructions),
+            start: 0,
             scale,
             failed: false,
+        }
+    }
+
+    /// For code that comes this many instructions after some other code. All
+    /// positions count from the start of that.
+    pub fn after(scale: u32, start: usize) -> Self {
+        Self {
+            start,
+            ..Self::with_room(scale, 0)
         }
     }
 
@@ -92,7 +123,7 @@ impl Assembler {
 
     /// Where the next instruction goes.
     pub fn position(&self) -> usize {
-        self.code.len()
+        self.start + self.code.len()
     }
 
     fn emit(&mut self, instruction: u32) {
@@ -108,6 +139,11 @@ impl Assembler {
     fn signed(&self, number: u32) -> i32 {
         let unused = 32 - (8 << self.scale);
         ((number << unused) as i32) >> unused
+    }
+
+    /// The number without the bits that a cell doesn't have.
+    pub fn trimmed(&self, number: u32) -> u32 {
+        number & (u32::MAX >> (32 - (8 << self.scale)))
     }
 
     fn number(&mut self, to: u32, number: u32) {
@@ -306,7 +342,7 @@ impl Assembler {
     pub fn test(&mut self, value: Register, plus: u32, trimmed: bool, zero: bool) -> Jump {
         let mut value = u32::from(value.0);
         let mut trimmed = trimmed || self.scale == 2;
-        let wanted = plus.wrapping_neg() & (u32::MAX >> (32 - (8 << self.scale)));
+        let wanted = self.trimmed(plus.wrapping_neg());
         if wanted != 0 {
             if trimmed && wanted <= PART {
                 // cmp
@@ -342,14 +378,29 @@ impl Assembler {
         self.land_at(jump, self.position());
     }
 
+    /// Whether a jump can go further than [`REACH`].
+    fn goes_far(&self, jump: Jump) -> bool {
+        // Only those without a condition do.
+        matches!(self.code[jump.0 - self.start] >> 26, 0x5 | 0x25)
+    }
+
+    /// Lets a jump that has to go far lead to another one here, if it can't.
+    pub fn extend(&mut self, jump: Jump) -> Jump {
+        if self.goes_far(jump) {
+            return jump;
+        }
+        self.land(jump);
+        self.jump()
+    }
+
     pub fn land_at(&mut self, jump: Jump, position: usize) {
         let distance = position as i64 - jump.0 as i64;
-        let instruction = &mut self.code[jump.0];
-        let (bits, shift) = if matches!(*instruction >> 26, 0x5 | 0x25) {
+        let (bits, shift) = if self.goes_far(jump) {
             (26, 0)
         } else {
             (19, 5)
         };
+        let instruction = &mut self.code[jump.0 - self.start];
         if distance.abs() >= 1 << (bits - 1) {
             self.failed = true;
         }
@@ -446,16 +497,12 @@ impl Assembler {
         self.move_by(to.0.into(), POINTER, self.bytes(at));
     }
 
-    /// Adds to the cell at a place: a number, or a register times that.
-    pub fn change_place(&mut self, place: Register, value: Option<Register>, times: u32) {
+    /// Adds a register times a number to the cell at a place.
+    pub fn change_place(&mut self, place: Register, value: Register, times: u32) {
         let size = self.scale << 30;
         let place = u32::from(place.0) << 5;
         self.emit(0x3940_0000 | size | place | u32::from(Register::SPARE.0));
-        if let Some(value) = value {
-            self.add_times(Register::SPARE, Register::SPARE, value, times);
-        } else {
-            self.add(Register::SPARE, Register::SPARE, times);
-        }
+        self.add_times(Register::SPARE, Register::SPARE, value, times);
         self.emit(0x3900_0000 | size | place | u32::from(Register::SPARE.0));
     }
 
@@ -534,6 +581,98 @@ impl Assembler {
         // ldp x29, x30, [sp], #FRAME and ret
         self.emit(0xa8c0_7bfd | ((FRAME / 8) as u32 % 128) << 15);
         self.emit(0xd65f_03c0);
+    }
+
+    /// Like [`Assembler::enter`], and the function also gets the address of some
+    /// counters and the one to go on from.
+    pub fn enter_somewhere(&mut self) {
+        self.enter();
+        self.with(0xaa00_03e0, COUNTERS, 0, 5);
+        // br x6
+        self.emit(0xd61f_00c0);
+    }
+
+    /// Goes to a place that ends with [`Assembler::finish`], so the engine also
+    /// gets this number.
+    pub fn leave_with(&mut self, number: u32, place: usize) {
+        self.number(1, number);
+        let jump = self.jump();
+        self.land_at(jump, place);
+    }
+
+    /// Takes 1 from a counter.
+    pub fn count_down(&mut self, counter: usize) {
+        let counter = counter as u32;
+        let (load, store) = if counter <= PART {
+            // Its number is part of the instructions.
+            (0xb940_0000 | counter << 10, 0xb900_0000 | counter << 10)
+        } else {
+            let place = Register::SPARE.0.into();
+            self.number(place, counter);
+            (0xb860_7800 | place << 16, 0xb820_7800 | place << 16)
+        };
+        self.emit(load | COUNTERS << 5 | A);
+        // subs
+        self.emit(0x7100_0400 | A << 5 | A);
+        self.emit(store | COUNTERS << 5 | A);
+    }
+
+    /// The jump is taken if that counter is at 0 or below.
+    pub fn is_over(&mut self) -> Jump {
+        self.conditional(NOT_POSITIVE)
+    }
+
+    /// Calls a part of the code that ends with [`Assembler::call_and_return`].
+    pub fn call_part(&mut self, place: usize) {
+        self.emit(0x9400_0000);
+        self.land_at(Jump(self.position() - 1), place);
+    }
+
+    /// Calls a function with what's shared and the value that has been passed,
+    /// and returns. The jump is taken if the function returns 0.
+    pub fn call_and_return(&mut self, function: usize) -> Jump {
+        self.with(0xaa00_03e0, RETURN, 0, 30);
+        self.with(0xaa00_03e0, 0, 0, SHARED);
+        self.call(function);
+        let stop = self.jump_if_nothing();
+        // ret
+        self.emit(0xd65f_0000 | RETURN << 5);
+        stop
+    }
+
+    /// Lets a function run what's left of a loop, whose number has been passed,
+    /// and returns. If the function returns 1, the instruction after the next one
+    /// comes first, because the loop has to go on by itself. The jump is taken if
+    /// it returns 0.
+    pub fn call_for_round(&mut self, function: usize) -> Jump {
+        self.with(0xaa00_03e0, RETURN, 0, 30);
+        self.call_with_number(function);
+        let stop = self.jump_if_nothing();
+        // cmp x0, #1
+        self.emit(0xf100_041f);
+        let by_itself = self.conditional(EQUAL);
+        self.with(0xaa00_03e0, POINTER, 0, 0);
+        self.emit(0xd65f_0000 | RETURN << 5);
+        self.land(by_itself);
+        // add x25, x25, #4
+        self.emit(0x9100_1000 | RETURN << 5 | RETURN);
+        self.emit(0xd65f_0000 | RETURN << 5);
+        stop
+    }
+
+    /// Lets each round of a loop begin with a call: writes where the code has to
+    /// go for that, instead of the first instruction, and returns the jump
+    /// there.
+    pub fn call_at_round(&mut self, nest: u32, call: usize, round: Round) -> u32 {
+        let start = self.position();
+        self.pass_number(nest);
+        self.call_part(call);
+        let jump = self.jump();
+        self.land_at(jump, round.after);
+        self.emit(round.first);
+        let jump = self.jump();
+        self.land_at(jump, round.start + 1);
+        0x1400_0000 | (start - round.start) as u32
     }
 
     fn call(&mut self, function: usize) {

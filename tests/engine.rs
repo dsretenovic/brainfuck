@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 
 use turbofuck::machine::{self, CellSize, Eof, Output, Settings, Stop};
-use turbofuck::program::Program;
+use turbofuck::program::{Patience, Program};
 
 const SIZES: [CellSize; 3] = [CellSize::Bits8, CellSize::Bits16, CellSize::Bits32];
 
@@ -14,11 +14,27 @@ fn parse(source: &str) -> Program<'_> {
     Program::parse(source.as_bytes()).expect("the brackets match")
 }
 
+/// A program as it usually runs, and one that becomes machine code before its
+/// first step.
+fn both(source: &str) -> [Program<'_>; 2] {
+    let mut compiled = parse(source);
+    compiled.patience = Patience {
+        draft: 0,
+        worth: 0,
+        ..Patience::default()
+    };
+    [parse(source), compiled]
+}
+
 /// What a program printed and how it ended.
 fn run(source: &str, input: &[u8], settings: &Settings) -> (Vec<u8>, Result<(), Stop>) {
-    let mut output = Vec::new();
-    let result = machine::run(&mut parse(source), settings, &mut &input[..], &mut output);
-    (output, result)
+    let [usual, compiled] = both(source).map(|mut program| {
+        let mut output = Vec::new();
+        let result = machine::run(&mut program, settings, &mut &input[..], &mut output);
+        (output, result)
+    });
+    assert_eq!(format!("{usual:?}"), format!("{compiled:?}"), "{source}");
+    usual
 }
 
 /// What a program prints when nothing stops it.
@@ -259,6 +275,24 @@ fn loops_that_only_add_leave_what_going_around_them_would() {
     assert_eq!(prints("+++[+>+<]>."), [253]);
 }
 
+#[test]
+fn large_numbers_are_exact() {
+    // 250 to the power of 4, first from a number that's read and then without
+    // one. The difference is only 0 if the program reads 250.
+    let settings = Settings {
+        cell_size: CellSize::Bits32,
+        ..Settings::default()
+    };
+    let (more, less) = ("+".repeat(250), "-".repeat(250));
+    let read = format!(",[->{more}<]>[->{more}<]>[->{more}<]<<");
+    let known = format!("{more}[->{more}<]>[->{more}<]>[->{less}<]<<");
+    let source = format!(",[>{read}{known}>>>[[-]+.[-]]<<<<,]");
+    let equal = [1, 250, 1, 250, 1, 250];
+    assert_eq!(output(&source, &equal, &settings), b"");
+    let not_equal = [1, 249, 1, 250, 1, 251, 1, 250];
+    assert_eq!(output(&source, &not_equal, &settings), [1, 1]);
+}
+
 /// Records what happens to the program's input and output, in order.
 struct Recorder<'a>(&'a RefCell<Vec<&'static str>>);
 
@@ -286,18 +320,20 @@ impl Write for Recorder<'_> {
 
 #[test]
 fn a_question_is_shown_before_the_program_waits_for_its_answer() {
-    let events = RefCell::new(Vec::new());
-    machine::run(
-        &mut parse("+.,."),
-        &Settings::default(),
-        &mut Recorder(&events),
-        &mut Recorder(&events),
-    )
-    .unwrap();
-    assert_eq!(
-        events.into_inner(),
-        ["write", "flush", "read", "write", "flush"]
-    );
+    for mut program in both("+.,.") {
+        let events = RefCell::new(Vec::new());
+        machine::run(
+            &mut program,
+            &Settings::default(),
+            &mut Recorder(&events),
+            &mut Recorder(&events),
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            ["write", "flush", "read", "write", "flush"]
+        );
+    }
 }
 
 /// Input that behaves differently each time it's read.
@@ -315,31 +351,25 @@ impl Read for Script {
 fn input_that_ended_is_not_asked_again() {
     // On a terminal, typing can go on after Ctrl-D. Nothing is left to read
     // the second time here, so asking again would panic.
-    let mut input = Script(vec![Ok(b"x"), Ok(b"")]);
-    let mut output = Vec::new();
-    machine::run(
-        &mut parse(",.,.,.,."),
-        &Settings::default(),
-        &mut input,
-        &mut output,
-    )
-    .unwrap();
-    assert_eq!(output, b"x\0\0\0");
+    for mut program in both(",.,.,.,.") {
+        let mut input = Script(vec![Ok(b"x"), Ok(b"")]);
+        let mut output = Vec::new();
+        let settings = Settings::default();
+        machine::run(&mut program, &settings, &mut input, &mut output).unwrap();
+        assert_eq!(output, b"x\0\0\0");
+    }
 }
 
 #[test]
 fn an_interrupted_read_is_tried_again() {
     let interrupted = || Err(io::ErrorKind::Interrupted.into());
-    let mut input = Script(vec![interrupted(), interrupted(), Ok(b"x")]);
-    let mut output = Vec::new();
-    machine::run(
-        &mut parse(",."),
-        &Settings::default(),
-        &mut input,
-        &mut output,
-    )
-    .unwrap();
-    assert_eq!(output, b"x");
+    for mut program in both(",.") {
+        let mut input = Script(vec![interrupted(), interrupted(), Ok(b"x")]);
+        let mut output = Vec::new();
+        let settings = Settings::default();
+        machine::run(&mut program, &settings, &mut input, &mut output).unwrap();
+        assert_eq!(output, b"x");
+    }
 }
 
 /// Output that nobody can write to.
@@ -360,15 +390,29 @@ impl Output for Closed {}
 #[test]
 fn failing_input_and_output_stop_the_program() {
     let settings = Settings::default();
-    let mut input = Script(vec![Err(io::ErrorKind::PermissionDenied.into())]);
-    match machine::run(&mut parse(",."), &settings, &mut input, &mut Vec::new()) {
-        Err(Stop::Input(error)) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
-        result => panic!("{result:?}"),
+    // None of these loops ends by itself.
+    for source in [",.", "+[>,<]", "+[>[-],[-]<]"] {
+        for mut program in both(source) {
+            let denied = || Err(io::ErrorKind::PermissionDenied.into());
+            let mut input = Script(vec![Ok(b"x"), Ok(b"y"), denied()]);
+            if source == ",." {
+                input.0.drain(..2);
+            }
+            match machine::run(&mut program, &settings, &mut input, &mut Vec::new()) {
+                Err(Stop::Input(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                }
+                result => panic!("{source}: {result:?}"),
+            }
+        }
     }
-    // The loop never ends by itself.
-    match machine::run(&mut parse("+[.]"), &settings, &mut io::empty(), &mut Closed) {
-        Err(Stop::Output(error)) => assert_eq!(error.kind(), io::ErrorKind::BrokenPipe),
-        result => panic!("{result:?}"),
+    for source in ["+.", "+[.]", "+[>+.<]"] {
+        for mut program in both(source) {
+            match machine::run(&mut program, &settings, &mut io::empty(), &mut Closed) {
+                Err(Stop::Output(error)) => assert_eq!(error.kind(), io::ErrorKind::BrokenPipe),
+                result => panic!("{source}: {result:?}"),
+            }
+        }
     }
 }
 

@@ -8,12 +8,19 @@ use std::sync::atomic::Ordering::{Relaxed, Release};
 
 use crate::program::nest::Nest;
 use crate::program::{Action, Program, Step, Transfer};
+use jit::Ran;
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 mod jit;
 #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
 #[path = "machine/no_jit.rs"]
+#[allow(dead_code)]
 mod jit;
+// Some of it is only for the JIT.
+#[cfg_attr(
+    not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))),
+    allow(dead_code)
+)]
 mod nest;
 
 /// How many bits a cell has. Its value wraps around at both ends.
@@ -156,8 +163,8 @@ pub fn run(
     result.and(flushed)
 }
 
-/// Runs a program a few steps at a time, until its loops are worked out as far
-/// as that's worth it, and then the rest in one go.
+/// Runs a program until it's worth it to do more than one step after the other,
+/// and then the rest of it with or without a JIT.
 fn execute<C: Cell>(
     program: &mut Program,
     settings: &Settings,
@@ -172,41 +179,135 @@ fn execute<C: Cell>(
         cells: &mut memory[jit::MARGIN..][..settings.tape.get()],
         wrap: settings.wrap,
     };
-    let rounds = (settings.jit && jit::SUPPORTED).then_some(program.patience.rounds);
-    program.whole = rounds.is_some();
-    let mut cache = LoopCache::default();
+    let mut place = Place::default();
+    if settings.jit && jit::SUPPORTED {
+        let mut shared = nest::Shared::new(program, &mut io, nest::Learned::default());
+        if program.patience.draft > 0 {
+            place.left = program
+                .patience
+                .draft
+                .saturating_add(program.steps.len() as u32);
+            let mut run = Run {
+                program,
+                tape: &mut tape,
+                nests: &[],
+                shared: &mut shared,
+            };
+            place = run.steps::<SOME>(place)?;
+            if place.step >= program.steps.len() {
+                return Ok(());
+            }
+        }
+        if let Some(draft) = jit::Draft::new(&mut shared) {
+            let learned = shared.learned;
+            return with_jit(program, &mut tape, &mut io, learned, draft, place);
+        }
+    }
+    without_jit(program, &mut tape, &mut io, place)
+}
+
+/// Runs a program a few steps at a time, until its loops are worked out as far
+/// as that's worth it, and then the rest in one go.
+fn without_jit<C: Cell>(
+    program: &mut Program,
+    tape: &mut Tape<C>,
+    io: &mut Io,
+    mut place: Place,
+) -> Result<(), Stop> {
     let mut nests = Vec::new();
     let mut learned = nest::Learned::default();
-    let mut place = Place::default();
     let mut limit = program.patience.steps;
     if limit == 0 {
         program.work_out();
     }
     loop {
         let new = program.nests[nests.len()..].iter();
-        nests.extend(new.map(|nest| nest::Routines::new(nest, rounds)));
-        let mut shared = nest::Shared::new(program, &mut io, learned);
+        nests.extend(new.map(|nest| nest::Routines::new(nest, None)));
+        let mut shared = nest::Shared::new(program, io, learned);
         let mut run = Run {
             program,
-            tape: &mut tape,
+            tape,
             nests: &nests,
             shared: &mut shared,
-            cache: &mut cache,
         };
         if limit == 0 {
             return run.steps::<TO_THE_END>(place).map(|_| ());
         }
-        let ran = run.steps::<SOME>(Place {
+        place = run.steps::<SOME>(Place {
             left: limit,
             ..place
-        });
-        place = ran?;
+        })?;
         if place.step >= program.steps.len() {
             return Ok(());
         }
         learned = shared.learned;
         if program.has_run(place.last) {
             limit = 0;
+        }
+    }
+}
+
+/// Runs a program with its draft, and compiles loops once they are worth it.
+fn with_jit<C: Cell>(
+    program: &mut Program,
+    tape: &mut Tape<C>,
+    io: &mut Io,
+    mut learned: nest::Learned<C>,
+    mut draft: jit::Draft,
+    mut place: Place,
+) -> Result<(), Stop> {
+    let mut nests: Vec<nest::Routines<C>> = Vec::new();
+    loop {
+        let mut shared = nest::Shared::new(program, io, learned);
+        // The loops are up to the draft.
+        let mut run = Run {
+            program,
+            tape,
+            nests: &[],
+            shared: &mut shared,
+        };
+        let chosen = loop {
+            match draft.run(&nests, run.tape.cells, place, run.shared)? {
+                Ran::Done => return Ok(()),
+                Ran::Steps(at) => {
+                    // It can go on after the next jump.
+                    place = run.steps::<SOME>(Place { left: 1, ..at })?;
+                    if place.step >= program.steps.len() {
+                        return Ok(());
+                    }
+                }
+                Ran::Over(at) => {
+                    place = at;
+                    if let Some(chosen) = draft.choose(at.step - 1, at.pointer, program) {
+                        break chosen;
+                    }
+                }
+            }
+        };
+        learned = shared.learned;
+        program.work_out_loop(chosen.start, chosen.end, chosen.repeats);
+        if chosen.repeats {
+            learned.cache = LoopCache::after_draft(chosen.start);
+        }
+        let new = program.nests[nests.len()..].iter();
+        nests.extend(new.map(|nest| nest::Routines::new(nest, Some(jit::exits(nest, program)))));
+        let routines = |seen: &jit::Seen| match program.steps[seen.start].action {
+            Action::Nest(index) => Some(&nests[index as usize]),
+            _ => None,
+        };
+        let seen = draft.seen(chosen.loops);
+        for this in &seen {
+            let outer = this.outer.map(|outer| &seen[outer]);
+            // To remember a loop also takes care of one that it runs only once.
+            let covered = outer.is_some_and(|outer| {
+                this.runs < 2 * outer.runs && routines(outer).is_some_and(|nest| nest.is_better())
+            });
+            if let Some(nest) = routines(this) {
+                nest.after_draft(this, covered, tape.cells.len(), &mut learned);
+            }
+        }
+        if let Action::Nest(index) = program.steps[chosen.start].action {
+            draft.link::<C>(&program.nests[index as usize], &mut learned.jit);
         }
     }
 }
@@ -222,7 +323,7 @@ fn steps_taken<C: Cell>(program: &Program, nest: &Nest, cells: &[C], pointer: us
         until: nest.end + 1,
         last: 0,
     };
-    let taken = experiment(program, cells, place, &mut LoopCache::default());
+    let (taken, _) = experiment(program, cells, place, LoopCache::default());
     taken.map_or(LIMIT, |place| LIMIT - place.left)
 }
 
@@ -231,10 +332,12 @@ fn experiment<C: Cell>(
     program: &Program,
     cells: &[C],
     place: Place,
-    cache: &mut LoopCache<C>,
-) -> Result<Place, Stop> {
+    cache: LoopCache<C>,
+) -> (Result<Place, Stop>, LoopCache<C>) {
     let (mut nothing, mut nowhere) = (io::empty(), io::sink());
     let mut io = Io::new(Input::none(&mut nothing), &mut nowhere, Eof::Zero);
+    let mut shared = nest::Shared::new(program, &mut io, nest::Learned::default());
+    shared.learned.cache = cache;
     let mut run = Run {
         program,
         tape: &mut Tape {
@@ -242,10 +345,9 @@ fn experiment<C: Cell>(
             wrap: false,
         },
         nests: &[],
-        shared: &mut nest::Shared::new(program, &mut io, nest::Learned::default()),
-        cache,
+        shared: &mut shared,
     };
-    run.steps::<RECORD>(place)
+    (run.steps::<RECORD>(place), shared.learned.cache)
 }
 
 /// Where a program is.
@@ -285,7 +387,6 @@ struct Run<'a, 'i, 's, 't, C> {
     tape: &'a mut Tape<'t, C>,
     nests: &'a [nest::Routines<C>],
     shared: &'a mut nest::Shared<'s, 'i, C>,
-    cache: &'a mut LoopCache<C>,
 }
 
 impl<C: Cell> Run<'_, '_, '_, '_, C> {
@@ -296,7 +397,6 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
             tape,
             nests,
             shared,
-            cache,
         } = self;
         let program = *program;
         let Place {
@@ -452,6 +552,7 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
                     }
                 }
                 Action::Repeat { start, nest } => {
+                    let cache = &mut shared.learned.cache;
                     if MODE == RECORD {
                         if Some(start as usize) == cache.start {
                             if pointer != 0 || *cell == zero {
@@ -461,24 +562,16 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
                             cache.rounds += 1;
                         }
                     } else if *cell != zero {
-                        // A loop that never repeats itself runs as a nest instead.
-                        let watched = nests.get(nest as usize);
-                        if watched.is_some_and(|nest| nest.trials.get() == 0) {
-                            another_round!(nest as usize);
+                        match nests.get(nest as usize) {
+                            // A loop that never repeats itself runs as a nest instead.
+                            Some(watched) if watched.trials.get() == 0 => {
+                                another_round!(nest as usize);
+                            }
+                            Some(watched) => watched.watch(cache, program, tape.cells, pointer),
+                            None => {
+                                cache.repeat(program, start as usize, &mut tape.cells[pointer..]);
+                            }
                         }
-                        let repeated =
-                            cache.repeat(program, start as usize, &mut tape.cells[pointer..]);
-                        if let Some(nest) = watched {
-                            // Only rounds that end where they began can repeat.
-                            let stayed = cache.pointer == pointer;
-                            nest.trials.set(if repeated {
-                                TRIAL
-                            } else {
-                                let one = if stayed { 1 } else { TRIAL / MOVES };
-                                nest.trials.get().saturating_sub(one)
-                            });
-                        }
-                        cache.pointer = pointer;
                     }
                     if tape.cells[pointer] != zero {
                         jump!(start as usize + 1);
@@ -489,17 +582,9 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
                     if *cell == zero {
                         jump!(program.after[index]);
                     }
-                    if MODE != RECORD && nests[index].starts() {
+                    let starts = |nest: &nest::Routines<C>| nest.trials.get() == 0;
+                    if MODE != RECORD && nests.get(index).is_some_and(starts) {
                         run_nest!(index);
-                    }
-                }
-                Action::Again(index) => {
-                    if *cell != zero {
-                        let index = index as usize;
-                        if MODE != RECORD && nests[index].goes_on(nests, shared) {
-                            run_nest!(index);
-                        }
-                        jump!(program.nests[index].start + 1);
                     }
                 }
                 Action::Round(index) => {
@@ -562,7 +647,7 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
 // record after a long run of jumps back to the same loop. These limits
 // affect the cost of a miss, never what the program computes.
 const WINDOW: usize = 28;
-const WARMUP: usize = 8192;
+const WARMUP: u64 = 8192;
 /// After how many rounds without a repetition a loop stops being watched, and
 /// after how many that moved the pointer.
 const TRIAL: u32 = WARMUP as u32 + 1024;
@@ -573,7 +658,7 @@ const EXPERIMENT: u32 = 65_536;
 
 struct LoopCache<C> {
     start: Option<usize>,
-    visits: usize,
+    visits: u64,
     before: [C; WINDOW],
     after: [C; WINDOW],
     rounds: usize,
@@ -583,13 +668,13 @@ struct LoopCache<C> {
     pointer: usize,
 }
 
-impl<C: Cell> Default for LoopCache<C> {
+impl<C: Default> Default for LoopCache<C> {
     fn default() -> Self {
         Self {
             start: None,
             visits: 0,
-            before: [C::default(); WINDOW],
-            after: [C::default(); WINDOW],
+            before: std::array::from_fn(|_| C::default()),
+            after: std::array::from_fn(|_| C::default()),
             rounds: 0,
             again: Some(false),
             pointer: 0,
@@ -598,6 +683,15 @@ impl<C: Cell> Default for LoopCache<C> {
 }
 
 impl<C: Cell> LoopCache<C> {
+    /// For a loop that has already gone around for as long as it has to.
+    fn after_draft(start: usize) -> Self {
+        Self {
+            start: Some(start),
+            visits: WARMUP - 1,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     fn repeat(&mut self, program: &Program, start: usize, cells: &mut [C]) -> bool {
         if self.start != Some(start) {
@@ -647,7 +741,7 @@ impl<C: Cell> LoopCache<C> {
             ..Place::default()
         };
         // Where it ends doesn't matter, only what it saves on the way.
-        let _ = experiment(program, window, place, self);
+        (_, *self) = experiment(program, window, place, std::mem::take(self));
     }
 }
 
