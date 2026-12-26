@@ -727,13 +727,14 @@ impl Assembler<'_> {
     }
 
     /// Lets a function move the pointer. It gets the place, how far to go at
-    /// once, in cells, and both ends of the tape.
+    /// once, in cells, both ends of the tape and the value to look for.
     #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
-    pub fn call_to_travel(&mut self, function: usize, by: i32) {
+    pub fn call_to_travel(&mut self, function: usize, by: i32, wanted: u32) {
         self.with(0xaa00_03e0, 0, 0, POINTER);
         self.number(1, by as u32);
         self.with(0xaa00_03e0, 2, 0, FIRST);
         self.with(0xaa00_03e0, 3, 0, END);
+        self.number(4, wanted);
         self.call(function);
         self.with(0xaa00_03e0, POINTER, 0, 0);
     }

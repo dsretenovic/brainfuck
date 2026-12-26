@@ -413,7 +413,7 @@ impl<'a> Compiler<'a> {
         for far in std::mem::take(&mut self.far) {
             self.code.land(far.jump);
             self.code.travel(far.before);
-            self.code.call_to_travel(self.functions.far, far.by);
+            self.code.call_to_travel(self.functions.far, far.by, 0);
             self.code.travel(far.after);
             let jump = self.code.jump();
             self.code.land_at(jump, far.back);

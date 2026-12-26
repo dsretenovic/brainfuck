@@ -489,20 +489,31 @@ fn place<C>(cell: *mut C, cells: *mut C) -> isize {
     cell.addr().wrapping_sub(cells.addr()) as isize / size_of::<C>() as isize
 }
 
-/// Goes on with a search from a cell that isn't 0, and returns where it ends:
-/// at a 0, or at the first cell beyond the tape.
-unsafe extern "C" fn far<C: Cell>(at: *mut C, by: i32, first: *mut C, end: *mut C) -> *mut C {
-    let by = by as isize;
+/// Goes on with a search from the last cell it has looked at, and returns where
+/// it ends: at a cell with this value, or at the first one beyond the tape.
+unsafe extern "C" fn far<C: Cell>(
+    at: *mut C,
+    by: i32,
+    first: *mut C,
+    end: *mut C,
+    wanted: u32,
+) -> *mut C {
+    let (by, wanted) = (by as isize, C::default().plus(wanted));
     let len = place(end, first) as usize;
-    let next = place(at, first).wrapping_add(by);
+    let mut at = place(at, first);
     let beyond = |at: isize| first.wrapping_offset(at);
+    // Some of the last cells can have been beyond the tape.
+    while at as usize >= len {
+        at -= by;
+    }
+    let next = at.wrapping_add(by);
     if next as usize >= len {
         return beyond(next);
     }
     // SAFETY: the next cell is on the tape.
     unsafe {
-        let found = C::far(first, len, next as usize, by, C::default());
-        if *first.add(found) == C::default() {
+        let found = C::far(first, len, next as usize, by, wanted);
+        if *first.add(found) == wanted {
             first.add(found)
         } else {
             beyond(found as isize + by)

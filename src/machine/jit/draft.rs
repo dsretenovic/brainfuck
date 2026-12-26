@@ -261,10 +261,15 @@ impl Writer<'_> {
             Action::Close(_) => self.close(index),
             Action::Open { moves, .. } => self.open(index, moves),
             Action::Scan { end, change: 0 } | Action::ReturnScan { turn: end, .. }
-                if self.is_near(end) =>
+                if self.is_near(end as usize, 1) =>
             {
-                self.search(end as usize);
                 last = end as usize;
+                self.search(last, last, 0);
+            }
+            // The step before the last one moves.
+            Action::Hunt { end, plus } if self.is_near(end as usize - 1, NEAR) => {
+                last = end as usize;
+                self.search(last, last - 1, plus);
             }
             Action::Scan { .. } | Action::ReturnScan { .. } | Action::Hunt { .. } => {
                 self.open(index, true);
@@ -437,19 +442,33 @@ impl Writer<'_> {
         }
     }
 
-    /// Whether a search can't go past the cells after the tape at once.
-    fn is_near(&self, end: u32) -> bool {
-        self.program.steps[end as usize].by.unsigned_abs() as usize <= super::MARGIN
+    /// Whether the move of a search is so short that this many of them can't go
+    /// past the cells after the tape.
+    fn is_near(&self, step: usize, moves: usize) -> bool {
+        self.program.steps[step].by.unsigned_abs() as usize <= super::MARGIN / moves
     }
 
-    /// Writes a search for a 0.
-    fn search(&mut self, end: usize) {
+    /// Writes a loop up to this end as a search. It adds a number to its cell,
+    /// and takes that back from the first one that holds just that. This step is
+    /// the one that moves.
+    fn search(&mut self, end: usize, step: usize, plus: u32) {
         self.go();
-        let by = self.program.steps[end].by;
+        let by = self.program.steps[step].by;
         let done = self.jump_if_zero();
-        let near: [_; NEAR] = std::array::from_fn(|i| self.code.look((i as i32 + 1) * by));
+        if plus != 0 {
+            self.add(plus);
+        }
+        let wanted = self.code.trimmed(plus);
+        let near: [_; NEAR] = std::array::from_fn(|i| {
+            let at = (i as i32 + 1) * by;
+            if plus == 0 {
+                self.code.look(at)
+            } else {
+                self.code.look_for(wanted, at)
+            }
+        });
         self.code.travel(NEAR as i32 * by);
-        self.code.call_to_travel(self.functions.far, by);
+        self.code.call_to_travel(self.functions.far, by, wanted);
         let mut arrived = [None; NEAR];
         arrived[0] = Some(self.code.jump());
         for i in (0..NEAR).rev() {
@@ -469,7 +488,10 @@ impl Writer<'_> {
         };
         if let Some(outside) = self.code.check(left, right, true) {
             // The engine makes the move that leaves the tape.
-            self.outside.push((outside, -by, end));
+            self.outside.push((outside, -by, step));
+        }
+        if plus != 0 {
+            self.code.store_number(0, 0);
         }
         if let Some(done) = done {
             self.code.land(done);

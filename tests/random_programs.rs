@@ -299,7 +299,11 @@ impl Random {
     fn hunt(&mut self, source: &mut Vec<u8>) {
         let (give, take) = self.pick(&[(b'-', b'+'), (b'+', b'-')]);
         let count = 1 + self.below(3);
-        let by = self.pick(&[-9, -4, -3, -2, -1, -1, 1, 1, 2, 3, 4, 9]);
+        let by = match self.below(16) {
+            // Only a few of these stay within the cells after the tape.
+            0 => self.pick(&[-1025, -1024, -500, 500, 1024, 1025]),
+            _ => self.pick(&[-9, -4, -3, -2, -1, -1, 1, 1, 2, 3, 4, 9]),
+        };
         source.push(b'[');
         source.extend(std::iter::repeat_n(give, count));
         self.shift(by, source);
