@@ -6,6 +6,11 @@ use std::num::NonZeroUsize;
 use crate::program::nest::Nest;
 use crate::program::{Action, Program, Step, Transfer};
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+mod jit;
+#[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
+#[path = "machine/no_jit.rs"]
+mod jit;
 mod nest;
 
 /// How many bits a cell has. Its value wraps around at both ends.
@@ -39,6 +44,8 @@ pub struct Settings {
     pub tape: NonZeroUsize,
     /// Whether the ends of the tape are joined.
     pub wrap: bool,
+    /// Whether to turn loops into machine code, where turbofuck can.
+    pub jit: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +55,7 @@ impl Default for Settings {
             eof: Eof::default(),
             tape: DEFAULT_TAPE,
             wrap: false,
+            jit: true,
         }
     }
 }
@@ -89,10 +97,17 @@ fn execute<C: Cell>(
     output: &mut dyn Write,
 ) -> Result<(), Stop> {
     let mut input = Input::new(input);
-    let mut tape = Tape::<C>::new(settings);
+    // `vec!` asks the system for zeros, which it only provides where the program
+    // goes. That's why a long tape costs nothing.
+    let mut memory = vec![C::default(); settings.tape.get() + 2 * jit::MARGIN];
+    let mut tape = Tape {
+        cells: &mut memory[jit::MARGIN..][..settings.tape.get()],
+        wrap: settings.wrap,
+    };
+    let rounds = (settings.jit && jit::SUPPORTED).then_some(program.patience.rounds);
     let mut cache = LoopCache::default();
     let mut nests = Vec::new();
-    let mut memory = Vec::new();
+    let mut learned = nest::Learned::default();
     let mut place = Place::default();
     let mut limit = program.patience.steps;
     if limit == 0 {
@@ -100,8 +115,8 @@ fn execute<C: Cell>(
     }
     loop {
         let new = program.nests[nests.len()..].iter();
-        nests.extend(new.map(nest::Routines::new));
-        let mut shared = nest::Shared::new(program, memory);
+        nests.extend(new.map(|nest| nest::Routines::new(nest, rounds)));
+        let mut shared = nest::Shared::new(program, learned);
         let mut run = Run {
             program,
             eof: settings.eof,
@@ -123,7 +138,7 @@ fn execute<C: Cell>(
         if place.step >= program.steps.len() {
             return Ok(());
         }
-        memory = shared.memory;
+        learned = shared.learned;
         if program.has_run(place.last) {
             limit = 0;
         }
@@ -159,11 +174,11 @@ fn experiment<C: Cell>(
         input: &mut Input::none(&mut nothing),
         output: &mut io::sink(),
         tape: &mut Tape {
-            cells: cells.to_vec(),
+            cells: &mut cells.to_vec(),
             wrap: false,
         },
         nests: &[],
-        shared: &mut nest::Shared::new(program, Vec::new()),
+        shared: &mut nest::Shared::new(program, nest::Learned::default()),
         cache,
     };
     run.steps::<RECORD>(place)
@@ -201,18 +216,18 @@ const SOME: u8 = 1;
 const RECORD: u8 = 2;
 
 /// A program that's running, and everything it works with.
-struct Run<'a, 'i, 's, C> {
+struct Run<'a, 'i, 's, 't, C> {
     program: &'a Program<'a>,
     eof: Eof,
     input: &'a mut Input<'i>,
     output: &'a mut dyn Write,
-    tape: &'a mut Tape<C>,
+    tape: &'a mut Tape<'t, C>,
     nests: &'a [nest::Routines<C>],
     shared: &'a mut nest::Shared<'s, C>,
     cache: &'a mut LoopCache<C>,
 }
 
-impl<C: Cell> Run<'_, '_, '_, C> {
+impl<C: Cell> Run<'_, '_, '_, '_, C> {
     /// Runs the program from this place on and returns where it stopped.
     fn steps<const MODE: u8>(&mut self, mut place: Place) -> Result<Place, Stop> {
         let Self {
@@ -278,7 +293,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
         macro_rules! run_nest {
             ($index:expr) => {{
                 let index: usize = $index;
-                let at = nests[index].run(nests, &mut tape.cells, pointer, shared);
+                let at = nests[index].run(nests, tape.cells, pointer, shared);
                 if at == nest::LEFT {
                     take_over!();
                 }
@@ -386,7 +401,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                             if pointer != 0 || *cell == zero {
                                 break;
                             }
-                            cache.after.copy_from_slice(&tape.cells);
+                            cache.after.copy_from_slice(tape.cells);
                             cache.rounds += 1;
                         }
                     } else if *cell != zero {
@@ -444,7 +459,7 @@ impl<C: Cell> Run<'_, '_, '_, C> {
                         shared.step = next;
                         nest::LEFT
                     } else {
-                        nest::block(block, nests, &mut tape.cells, pointer, shared)
+                        nest::block(block, nests, tape.cells, pointer, shared)
                     };
                     if at == nest::LEFT {
                         take_over!();
@@ -610,8 +625,8 @@ cell! {
 }
 
 /// The cells, and what happens at their ends.
-struct Tape<C> {
-    cells: Vec<C>,
+struct Tape<'a, C> {
+    cells: &'a mut [C],
     wrap: bool,
 }
 
@@ -621,16 +636,7 @@ enum Edge {
     Right(usize),
 }
 
-impl<C: Cell> Tape<C> {
-    /// `vec!` asks the system for zeros, which it only provides where the
-    /// program goes. That's why a long tape costs nothing.
-    fn new(settings: &Settings) -> Self {
-        Self {
-            cells: vec![C::default(); settings.tape.get()],
-            wrap: settings.wrap,
-        }
-    }
-
+impl<C: Cell> Tape<'_, C> {
     /// Where the pointer is after a move.
     #[inline]
     fn shift(&self, pointer: usize, by: isize) -> Result<usize, Edge> {

@@ -91,6 +91,9 @@ struct Arguments {
     /// Join the ends of the tape instead of stopping there
     #[arg(long, overrides_with = "wrap")]
     wrap: bool,
+    /// Interpret all of the program instead of compiling parts of it
+    #[arg(long, overrides_with = "no_jit")]
+    no_jit: bool,
     /// Disable colored output
     #[arg(long, global = true, overrides_with = "no_color")]
     no_color: bool,
@@ -226,6 +229,7 @@ where
                 eof: arguments.eof,
                 tape: arguments.tape,
                 wrap: arguments.wrap,
+                jit: !arguments.no_jit,
             },
         ),
     })
@@ -443,6 +447,7 @@ mod tests {
             eof: Eof::MinusOne,
             tape: NonZeroUsize::new(30_000).unwrap(),
             wrap: true,
+            jit: false,
         };
         let options = [
             "--eof",
@@ -451,6 +456,7 @@ mod tests {
             "--tape",
             "30000",
             "--wrap",
+            "--no-jit",
             "--no-color",
         ];
         assert_eq!(

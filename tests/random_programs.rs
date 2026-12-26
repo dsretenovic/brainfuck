@@ -90,22 +90,34 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
         steps: 0,
         times: 0,
         extra: 0,
+        rounds: 0,
     };
     let every_jump = Patience {
         steps: 1,
         times: 1,
-        extra: 0,
+        ..at_once
     };
     let on_the_way = Patience {
         steps: 1 + ((7 * source.len() + input.len()) % 61) as u32,
         times: (source.len() % 3) as u32,
-        extra: 0,
+        ..at_once
     };
-    for (source, patience) in [
-        (source, at_once),
-        (&longer, every_jump),
-        (source, on_the_way),
+    // Compile loops before their first round, when nothing is known about the
+    // loops in them, or after a few.
+    let few = 1 + (source.len() % 5) as u32;
+    let after_a_few = |patience| Patience {
+        rounds: few,
+        ..patience
+    };
+    for (source, patience, jit) in [
+        (source, at_once, false),
+        (&longer, every_jump, false),
+        (source, on_the_way, false),
+        (source, at_once, true),
+        (source, after_a_few(at_once), true),
+        (&longer, after_a_few(every_jump), true),
     ] {
+        let settings = &Settings { jit, ..*settings };
         let mut program = Program::parse(source).unwrap();
         program.patience = patience;
         let mut output = Vec::new();
@@ -397,6 +409,7 @@ fn shortcuts_change_nothing_about_random_programs() {
             eof: random.pick(&[Eof::Zero, Eof::MinusOne, Eof::Unchanged]),
             tape: NonZeroUsize::new(random.pick(&[1, 2, 3, 5, 10, 100])).unwrap(),
             wrap: random.pick(&[true, false]),
+            ..Settings::default()
         };
         let mut source = Vec::new();
         random.commands(3, &mut source);

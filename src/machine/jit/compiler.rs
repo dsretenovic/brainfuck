@@ -1,0 +1,1429 @@
+//! Turns a loop and the loops in it into machine code.
+//!
+//! While it writes the code, the compiler keeps track of which cells are in
+//! registers and which of them hold a number it knows. A cell only goes back
+//! to the tape when the pointer moves somewhere unknown, or when the code
+//! leaves. That works because most loops come back to where they began, so
+//! the compiler knows how far away each cell is.
+
+use std::cmp::Reverse;
+use std::rc::Rc;
+
+use super::MARGIN;
+use super::arch::{Assembler, Jump, Register};
+use crate::program::nest::{Item, Kind, Nest, Window};
+
+type Items = [(Kind, Item)];
+
+/// How to run a loop inside the one that's compiled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Way {
+    /// It has never run, so the code leaves if it has to after all.
+    Leave,
+    /// The engine has something better for it than compiled code.
+    Call,
+    Compile,
+}
+
+/// The functions that compiled code calls.
+#[derive(Clone, Copy)]
+pub struct Functions {
+    /// Goes on with a search.
+    pub far: usize,
+    /// Hands over to the steps.
+    pub leave: usize,
+    /// Runs another loop.
+    pub run: usize,
+}
+
+/// How the steps go on when compiled code leaves.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Exit {
+    /// How many cells to the left of the pointer they begin, and with which
+    /// step.
+    pub back: i32,
+    pub step: u32,
+    /// The search right before that, if there was one.
+    pub search: Option<Search>,
+    /// The loop that had never run before, if it's because of one.
+    pub new: Option<u32>,
+}
+
+impl Exit {
+    /// The steps go on right here, with this one.
+    fn at(step: u32) -> Self {
+        Self {
+            back: 0,
+            step,
+            search: None,
+            new: None,
+        }
+    }
+}
+
+/// A search that may have gone past the end of the tape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Search {
+    pub by: i32,
+    /// What it added to each cell.
+    pub plus: u32,
+    pub back: i32,
+    pub step: u32,
+}
+
+/// What the compiler knows about the value of a cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Value {
+    Known(u32),
+    /// A register and a number that has to be added.
+    Held(Register, u32),
+}
+use Value::{Held, Known};
+
+/// A cell whose value the compiler knows or has in a register.
+#[derive(Clone, Copy, Debug)]
+struct Cached {
+    /// The distance from the pointer's register.
+    at: i32,
+    value: Value,
+    /// Whether the tape still has an older value.
+    dirty: bool,
+    /// Whether code further on expects it where it is.
+    fixed: bool,
+    /// When it was used last.
+    used: u32,
+}
+
+/// What the compiler knows about the value in a register.
+#[derive(Clone, Copy, Debug, Default)]
+struct Facts {
+    /// The bits above the size of a cell are 0.
+    trimmed: bool,
+    /// The others aren't all 0.
+    nonzero: bool,
+}
+
+/// What a loop does with one of its cells in a round.
+#[derive(Clone, Copy, Debug)]
+struct Use {
+    at: i32,
+    /// About how often it's used.
+    weight: u32,
+    writes: u32,
+    /// Whether the only change is that it's counted down by 1.
+    counted: bool,
+    /// Its value at the end of the round, if that's always the same.
+    end: Option<u32>,
+}
+
+/// What some items do with the cells around the pointer.
+#[derive(Clone, Debug, Default)]
+struct Uses {
+    /// The cells in order.
+    cells: Vec<Use>,
+    bounds: Bounds,
+}
+
+/// The distances to the first and last of some cells.
+type Bounds = (i32, i32);
+
+/// What a loop does, before any code is written.
+struct Info {
+    items: Vec<(Kind, Item)>,
+    way: Way,
+    /// What a whole round does. Nothing if it moves the pointer to a place that
+    /// isn't known in advance.
+    uses: Option<Uses>,
+    /// How far a round moves the pointer altogether, if that's known, and how
+    /// far after its last item.
+    total: i32,
+    shift: i32,
+    window: Window,
+    /// The loop's first step.
+    start: u32,
+    /// How many items it has, with those of the loops in it.
+    size: usize,
+}
+
+impl Info {
+    /// What the loop does if it ends where it began.
+    fn stays(&self) -> Option<&Uses> {
+        self.uses.as_ref().filter(|_| self.total == 0)
+    }
+}
+
+/// How many registers have to be free for the code between two loops.
+const SPARE: usize = 5;
+/// How many cells a search looks at itself before it calls a function.
+const NEAR: usize = 6;
+/// How many items the code for one loop can have. The loops in it that don't
+/// fit are called instead.
+const LARGEST: usize = 4096;
+/// How many cells to keep track of at the same time.
+const MOST: usize = 48;
+/// How many rounds an inner loop is supposed to run each time.
+const ROUNDS: u32 = 8;
+
+/// Code that leaves: a jump to it, how the steps go on, and which cells have to
+/// be stored first.
+struct Leaving {
+    jump: Jump,
+    exit: Exit,
+    cells: Vec<(i32, Value)>,
+}
+
+pub struct Compiler<'a> {
+    nests: &'a [Nest],
+    way: &'a dyn Fn(usize) -> Way,
+    functions: Functions,
+    code: Assembler,
+    /// All bits of a cell.
+    mask: u32,
+    infos: Vec<Option<Rc<Info>>>,
+    cells: Vec<Cached>,
+    /// How many of these cells need each register. One that remembers a place on
+    /// the tape is needed once.
+    users: [u8; Register::COUNT],
+    facts: [Facts; Register::COUNT],
+    /// Where the program's pointer is, as seen from its register.
+    at: i32,
+    /// The cells that surely are on the tape. If nothing is known about an end,
+    /// it's as far away as it can be on the other side.
+    bounds: Bounds,
+    /// Where the last way along the tape began, if the next one goes back.
+    began: Option<Register>,
+    time: u32,
+    leaving: Vec<Leaving>,
+    /// Long searches: a jump there, the stride and where the code goes on.
+    far: Vec<(Jump, i32, usize)>,
+    /// Jumps to the end from where another function has already left.
+    left: Vec<Jump>,
+}
+
+impl<'a> Compiler<'a> {
+    pub fn new(
+        nests: &'a [Nest],
+        way: &'a dyn Fn(usize) -> Way,
+        functions: Functions,
+        scale: u32,
+    ) -> Self {
+        Self {
+            nests,
+            way,
+            functions,
+            code: Assembler::new(scale),
+            mask: u32::MAX >> (32 - (8 << scale)),
+            infos: (0..nests.len()).map(|_| None).collect(),
+            cells: Vec::new(),
+            users: [0; Register::COUNT],
+            facts: [Facts::default(); Register::COUNT],
+            at: 0,
+            bounds: (0, 0),
+            began: None,
+            time: 0,
+            leaving: Vec::new(),
+            far: Vec::new(),
+            left: Vec::new(),
+        }
+    }
+
+    /// Compiles a loop that starts at a cell that isn't 0. The numbers of its
+    /// exits begin with the one given.
+    pub fn compile(mut self, nest: usize, exits: usize) -> Option<(Assembler, Vec<Exit>)> {
+        let info = self.inspect(nest);
+        self.code.enter();
+        if let Some(uses) = info.stays() {
+            self.check(uses.bounds, Exit::at(info.window.step));
+            self.stay(&info.items, uses, 0, true, true);
+            self.flush();
+        } else {
+            self.wander(&info);
+        }
+        self.code.finish();
+        let exits = self.finish(exits);
+        (!self.code.failed).then_some((self.code, exits))
+    }
+
+    /// Writes the code that rarely runs: long searches and exits.
+    fn finish(&mut self, first: usize) -> Vec<Exit> {
+        for (jump, by, back) in std::mem::take(&mut self.far) {
+            self.code.land(jump);
+            self.code.call_to_travel(self.functions.far, by);
+            let jump = self.code.jump();
+            self.code.land_at(jump, back);
+        }
+        let mut exits: Vec<Exit> = Vec::new();
+        let mut together = Vec::new();
+        for Leaving { jump, exit, cells } in std::mem::take(&mut self.leaving) {
+            self.code.land(jump);
+            for (at, value) in cells {
+                self.store(value, at);
+            }
+            if exits.last() != Some(&exit) {
+                exits.push(exit);
+            }
+            self.code.pass_number((first + exits.len() - 1) as u32);
+            together.push(self.code.jump());
+        }
+        if !together.is_empty() {
+            for jump in together {
+                self.code.land(jump);
+            }
+            self.code.call_with_number(self.functions.leave);
+        }
+        for jump in std::mem::take(&mut self.left) {
+            self.code.land(jump);
+        }
+        self.code.exit();
+        exits
+    }
+}
+
+/// What a loop does, before any code is written.
+impl Compiler<'_> {
+    fn inspect(&mut self, index: usize) -> Rc<Info> {
+        if let Some(info) = &self.infos[index] {
+            return Rc::clone(info);
+        }
+        let nest = &self.nests[index];
+        let mut info = Info {
+            items: Vec::new(),
+            way: (self.way)(index),
+            uses: None,
+            total: 0,
+            shift: nest.shift,
+            window: nest.window,
+            start: nest.start as u32,
+            size: 1,
+        };
+        if info.way == Way::Compile {
+            for (kind, item) in nest.items() {
+                // The registers take care of what's carried from round to round.
+                if matches!(kind, Kind::Count | Kind::Carry | Kind::Pull) {
+                    let mix = Item { times: 1, ..item };
+                    let set = Item {
+                        to: item.from,
+                        plus: 0,
+                        ..item
+                    };
+                    info.items.extend([(Kind::Mix, mix), (Kind::Set, set)]);
+                } else {
+                    info.items.push((kind, item));
+                }
+                if kind == Kind::Loop {
+                    info.size += self.inspect(item.index as usize).size;
+                }
+            }
+            info.size += info.items.len();
+            if info.size > LARGEST {
+                (info.way, info.size) = (Way::Call, 1);
+            }
+        }
+        if info.way == Way::Compile {
+            let (mut uses, count, at) = self.survey(&info.items);
+            if count == info.items.len() {
+                info.total = at + info.shift;
+                uses.read(info.total);
+                uses.reach(0, bounds(info.window));
+                info.uses = Some(uses);
+            }
+        }
+        let info = Rc::new(info);
+        self.infos[index] = Some(Rc::clone(&info));
+        info
+    }
+
+    /// Finds out what items do with the cells around the pointer, up to one that
+    /// moves it to a place that isn't known in advance. Also returns how many
+    /// items that are and where they leave the pointer.
+    fn survey(&mut self, items: &Items) -> (Uses, usize, i32) {
+        let mut uses = Uses::default();
+        let (mut i, mut at) = (0, 0);
+        while let Some(&(kind, item)) = items.get(i) {
+            let (to, from) = (at + item.to, at + item.from);
+            match kind {
+                Kind::Add => {
+                    let cell = uses.write(to);
+                    cell.counted = cell.writes == 1 && item.plus & self.mask == self.mask;
+                    cell.end = cell.end.map(|end| end.wrapping_add(item.plus) & self.mask);
+                }
+                Kind::Set => uses.write(to).end = Some(item.plus & self.mask),
+                Kind::Mix | Kind::Copy => {
+                    let source = uses.read(from).end;
+                    let more = source.map(|n| n.wrapping_mul(item.times).wrapping_add(item.plus));
+                    let cell = uses.write(to);
+                    let before = if kind == Kind::Copy {
+                        Some(0)
+                    } else {
+                        cell.end
+                    };
+                    let sum = before.zip(more).map(|(a, b)| a.wrapping_add(b));
+                    cell.end = sum.map(|sum| sum & self.mask);
+                }
+                Kind::If => {
+                    let inside = condition(&items[i + 1..]);
+                    let (inner, ..) = self.survey(inside);
+                    uses.read(to);
+                    uses.include(&inner, at, 1, to);
+                    i += inside.len() + 1;
+                }
+                Kind::Rungs => {
+                    uses.read(at);
+                    uses.write(to).end = None;
+                }
+                Kind::Down => uses.write(at).end = None,
+                Kind::Loop | Kind::Leave => {
+                    uses.read(to);
+                    if kind == Kind::Loop {
+                        let info = self.inspect(item.index as usize);
+                        if info.way != Way::Leave {
+                            let Some(inner) = info.stays() else { break };
+                            uses.include(inner, to, ROUNDS, to);
+                            uses.reach(to, inner.bounds);
+                        }
+                    }
+                    at = to;
+                    uses.read(at).end = Some(0);
+                    uses.reach(at, bounds(item.window));
+                }
+                _ => {
+                    uses.read(to);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        (uses, i, at)
+    }
+
+    /// Whether an item moves the pointer to a place that isn't known in advance.
+    fn wanders(&mut self, (kind, item): (Kind, Item)) -> bool {
+        if kind == Kind::Loop {
+            let info = self.inspect(item.index as usize);
+            return info.way != Way::Leave && info.stays().is_none();
+        }
+        kind.searches() || kind == Kind::SeekAdd
+    }
+
+    /// The cells that have to be on the tape for some items, up to the next one
+    /// that wanders. The window is that of the first items.
+    fn reach(&mut self, items: &Items, window: Window) -> Bounds {
+        let mut uses = Uses {
+            bounds: bounds(window),
+            ..Uses::default()
+        };
+        let mut at = 0;
+        for &(kind, item) in items {
+            if self.wanders((kind, item)) {
+                break;
+            }
+            if !matches!(kind, Kind::Loop | Kind::Leave) {
+                continue;
+            }
+            at += item.to;
+            uses.reach(at, bounds(item.window));
+            if kind == Kind::Loop
+                && let Some(inner) = self.inspect(item.index as usize).stays()
+            {
+                uses.reach(at, inner.bounds);
+            }
+        }
+        uses.bounds
+    }
+}
+
+fn bounds(window: Window) -> Bounds {
+    (window.left, window.left + window.span as i32)
+}
+
+/// The items of the condition that these are the rest of.
+fn condition(items: &Items) -> &Items {
+    let end = items.iter().position(|&(kind, _)| kind == Kind::Fi);
+    &items[..end.unwrap_or(items.len())]
+}
+
+/// Whether the next search goes back the way that ends before these items.
+fn goes_back(items: &Items) -> bool {
+    let next = items.iter().find(|(kind, _)| !kind.is_straight());
+    next.is_some_and(|&(kind, _)| kind == Kind::Return)
+}
+
+impl Uses {
+    fn reach(&mut self, at: i32, (left, right): Bounds) {
+        self.bounds.0 = self.bounds.0.min(at + left);
+        self.bounds.1 = self.bounds.1.max(at + right);
+    }
+
+    fn get(&self, at: i32) -> Option<&Use> {
+        let i = self.cells.binary_search_by_key(&at, |cell| cell.at).ok()?;
+        Some(&self.cells[i])
+    }
+
+    fn writes(&self, at: i32) -> bool {
+        self.get(at).is_some_and(|cell| cell.writes > 0)
+    }
+
+    fn cell(&mut self, at: i32, weight: u32) -> &mut Use {
+        let i = self.cells.binary_search_by_key(&at, |cell| cell.at);
+        let i = i.unwrap_or_else(|i| {
+            let cell = Use {
+                at,
+                weight: 0,
+                writes: 0,
+                counted: false,
+                end: None,
+            };
+            self.cells.insert(i, cell);
+            i
+        });
+        let cell = &mut self.cells[i];
+        cell.weight = cell.weight.saturating_add(weight);
+        cell
+    }
+
+    fn read(&mut self, at: i32) -> &mut Use {
+        self.cell(at, 1)
+    }
+
+    fn write(&mut self, at: i32) -> &mut Use {
+        let cell = self.cell(at, 1);
+        cell.writes += 1;
+        cell.counted = false;
+        cell
+    }
+
+    /// Adds what a loop or condition does some cells further on. It may not run
+    /// at all, but only if the cell at `tested` is 0.
+    fn include(&mut self, inner: &Self, by: i32, rounds: u32, tested: i32) {
+        for inner in &inner.cells {
+            let at = by + inner.at;
+            let cell = self.cell(at, inner.weight.saturating_mul(rounds));
+            if inner.writes == 0 {
+                continue;
+            }
+            cell.counted = cell.writes == 0 && rounds == 1 && inner.counted;
+            cell.writes += inner.writes;
+            let before = if at == tested { Some(0) } else { cell.end };
+            cell.end = before.filter(|_| inner.end == before);
+        }
+    }
+}
+
+/// Which cells are in registers.
+impl Compiler<'_> {
+    fn find(&self, at: i32) -> Option<usize> {
+        self.cells.iter().position(|cell| cell.at == at)
+    }
+
+    fn known(&self, at: i32) -> Option<u32> {
+        match self.cells[self.find(at)?].value {
+            Known(number) => Some(number),
+            Held(..) => None,
+        }
+    }
+
+    /// Whether a cell is 0, if that's known.
+    fn is_zero(&self, at: i32) -> Option<bool> {
+        match self.cells[self.find(at)?].value {
+            Known(number) => Some(number == 0),
+            Held(register, 0) if self.facts[register.index()].nonzero => Some(false),
+            Held(..) => None,
+        }
+    }
+
+    fn need(&mut self, value: Value) {
+        if let Held(register, _) = value {
+            self.users[register.index()] += 1;
+        }
+    }
+
+    fn release(&mut self, value: Value) {
+        if let Held(register, _) = value {
+            self.users[register.index()] -= 1;
+        }
+    }
+
+    /// Notes the value of a cell.
+    fn note(&mut self, at: i32, value: Value, dirty: bool) {
+        let value = match value {
+            Known(number) => Known(number & self.mask),
+            Held(register, plus) => Held(register, plus & self.mask),
+        };
+        self.time += 1;
+        self.need(value);
+        if let Some(i) = self.find(at) {
+            self.release(self.cells[i].value);
+            let cell = &mut self.cells[i];
+            (cell.value, cell.dirty, cell.used) = (value, dirty, self.time);
+        } else {
+            self.cells.push(Cached {
+                at,
+                value,
+                dirty,
+                fixed: false,
+                used: self.time,
+            });
+        }
+    }
+
+    /// Changes the value of a cell.
+    fn put(&mut self, at: i32, value: Value) {
+        self.note(at, value, true);
+    }
+
+    fn drop(&mut self, i: usize) {
+        self.release(self.cells[i].value);
+        self.cells.swap_remove(i);
+    }
+
+    fn store(&mut self, value: Value, at: i32) {
+        match value {
+            Known(number) => self.code.store_number(number, at),
+            Held(register, 0) => self.code.store(register, at),
+            Held(register, plus) => self.code.store_sum(register, plus, at),
+        }
+    }
+
+    /// Brings the tape up to date for a cell.
+    fn save(&mut self, i: usize) {
+        let Cached {
+            at, value, dirty, ..
+        } = self.cells[i];
+        if !dirty {
+            return;
+        }
+        if let Held(register, plus) = value
+            && plus != 0
+            && self.users[register.index()] == 1
+        {
+            // The sum may be needed again.
+            self.bring(register, value);
+            self.cells[i].value = Held(register, 0);
+        }
+        self.store(self.cells[i].value, at);
+        self.cells[i].dirty = false;
+    }
+
+    /// Brings the tape up to date.
+    fn flush(&mut self) {
+        for i in 0..self.cells.len() {
+            self.save(i);
+        }
+    }
+
+    /// The cells that aren't up to date on the tape.
+    fn unsaved(&self) -> Vec<(i32, Value)> {
+        let dirty = self.cells.iter().filter(|cell| cell.dirty);
+        dirty.map(|cell| (cell.at, cell.value)).collect()
+    }
+
+    /// Forgets all cells. The tape has to be up to date.
+    fn forget(&mut self) {
+        for cell in std::mem::take(&mut self.cells) {
+            debug_assert!(!cell.dirty);
+            self.release(cell.value);
+        }
+    }
+
+    /// Finds a register for a new value, but takes none of these.
+    fn register(&mut self, taken: &[Register]) -> Register {
+        loop {
+            let free = |&i: &usize| self.users[i] == 0 && !taken.contains(&Register::new(i));
+            if let Some(i) = (0..Register::COUNT).find(free) {
+                self.facts[i] = Facts::default();
+                return Register::new(i);
+            }
+            if !self.make_way(taken) {
+                self.code.failed = true;
+                return Register::new(0);
+            }
+        }
+    }
+
+    /// Gives up the cell that hasn't been used for the longest time.
+    fn make_way(&mut self, taken: &[Register]) -> bool {
+        let in_register = |cell: &Cached| match cell.value {
+            Held(register, _) => !taken.contains(&register),
+            Known(_) => false,
+        };
+        let oldest = (0..self.cells.len())
+            .filter(|&i| in_register(&self.cells[i]))
+            .min_by_key(|&i| (self.cells[i].fixed, self.cells[i].used));
+        let Some(i) = oldest else { return false };
+        self.save(i);
+        self.drop(i);
+        true
+    }
+
+    /// Keeps track of fewer cells if it's too many.
+    fn tidy(&mut self) {
+        while self.cells.len() > MOST {
+            let cells = self.cells.iter().enumerate();
+            let oldest = cells.min_by_key(|(_, cell)| (cell.fixed, cell.used));
+            let Some((i, _)) = oldest else { return };
+            self.save(i);
+            self.drop(i);
+        }
+    }
+
+    /// The value of a cell, from the tape if it has to be.
+    fn value(&mut self, at: i32, taken: &[Register]) -> Value {
+        if let Some(i) = self.find(at) {
+            self.time += 1;
+            self.cells[i].used = self.time;
+            return self.cells[i].value;
+        }
+        let register = self.register(taken);
+        self.code.load(register, at);
+        self.facts[register.index()].trimmed = true;
+        self.note(at, Held(register, 0), false);
+        Held(register, 0)
+    }
+
+    /// A register for the next value of a cell: the one it has, unless something
+    /// else needs that too.
+    fn target(&mut self, at: i32, taken: &[Register]) -> Register {
+        if let Some(i) = self.find(at)
+            && let Held(register, _) = self.cells[i].value
+            && self.users[register.index()] == 1
+        {
+            return register;
+        }
+        self.register(taken)
+    }
+
+    /// Puts a value in a register.
+    fn bring(&mut self, to: Register, value: Value) {
+        self.facts[to.index()] = match value {
+            Known(number) => {
+                let number = number & self.mask;
+                self.code.set(to, number);
+                Facts {
+                    trimmed: true,
+                    nonzero: number != 0,
+                }
+            }
+            Held(from, plus) => {
+                let plus = plus & self.mask;
+                if plus != 0 || from != to {
+                    self.code.add(to, from, plus);
+                }
+                let facts = if from == Register::SPARE {
+                    Facts::default()
+                } else {
+                    self.facts[from.index()]
+                };
+                if plus == 0 {
+                    facts
+                } else {
+                    // Counting down anything but 0 leaves the bits above alone.
+                    Facts {
+                        trimmed: facts.trimmed && facts.nonzero && plus == self.mask,
+                        nonzero: false,
+                    }
+                }
+            }
+        };
+    }
+
+    /// Gives a cell a register that has just its value and that nothing else
+    /// needs.
+    fn own(&mut self, at: i32) {
+        let Some(i) = self.find(at) else { return };
+        let Cached { value, dirty, .. } = self.cells[i];
+        let taken = match value {
+            Held(register, _) => vec![register],
+            Known(_) => vec![],
+        };
+        let to = self.target(at, &taken);
+        if value != Held(to, 0) {
+            self.bring(to, value);
+            self.note(at, Held(to, 0), dirty);
+        }
+    }
+
+    /// Puts several values in registers that can hold each other's old values.
+    fn exchange(&mut self, mut moves: Vec<(Register, Value)>) {
+        let reads = |value: Value, register| matches!(value, Held(from, _) if from == register);
+        while !moves.is_empty() {
+            let ready = (0..moves.len()).find(|&i| {
+                let mut others = moves.iter().enumerate().filter(|&(j, _)| i != j);
+                others.all(|(_, &(_, value))| !reads(value, moves[i].0))
+            });
+            if let Some(i) = ready {
+                let (to, value) = moves.swap_remove(i);
+                self.bring(to, value);
+                continue;
+            }
+            // They wait for each other in a circle.
+            let first = moves[0].0;
+            self.code.copy(Register::SPARE, first);
+            for (_, value) in &mut moves {
+                if let Held(from, _) = value
+                    && *from == first
+                {
+                    *from = Register::SPARE;
+                }
+            }
+        }
+    }
+
+    /// Makes everything as it was at the head of a loop, for the next round.
+    fn restore(&mut self, head: &[Cached], facts: &[Facts]) {
+        let mut i = 0;
+        while let Some(cell) = self.cells.get(i) {
+            if head.iter().any(|kept| kept.at == cell.at) {
+                i += 1;
+            } else {
+                self.save(i);
+                self.drop(i);
+            }
+        }
+        let (mut moves, mut loads) = (Vec::new(), Vec::new());
+        for kept in head {
+            let now = self.find(kept.at);
+            if let Some(i) = now
+                && !kept.dirty
+            {
+                self.save(i);
+            }
+            // The compiler only says that it knows a number at the head of a
+            // loop if each round ends with it.
+            let Held(home, plus) = kept.value else {
+                continue;
+            };
+            match now.map(|i| self.cells[i].value) {
+                Some(value) if value == kept.value => {}
+                Some(Known(number)) => moves.push((home, Known(number.wrapping_sub(plus)))),
+                Some(Held(from, more)) => moves.push((home, Held(from, more.wrapping_sub(plus)))),
+                None => loads.push((home, kept.at, plus)),
+            }
+        }
+        self.exchange(moves);
+        for (home, at, plus) in loads {
+            self.code.load(home, at);
+            self.facts[home.index()] = Facts {
+                trimmed: true,
+                nonzero: false,
+            };
+            self.bring(home, Held(home, plus.wrapping_neg()));
+        }
+        self.forget_all();
+        for kept in head {
+            self.need(kept.value);
+            if let Held(home, _) = kept.value {
+                let i = home.index();
+                if facts[i].trimmed && !self.facts[i].trimmed {
+                    self.code.trim(home, home);
+                    self.facts[i].trimmed = true;
+                }
+            }
+        }
+        self.cells = head.to_vec();
+    }
+
+    /// Forgets all cells, even if the tape isn't up to date.
+    fn forget_all(&mut self) {
+        for cell in std::mem::take(&mut self.cells) {
+            self.release(cell.value);
+        }
+    }
+}
+
+/// Where the pointer is.
+impl Compiler<'_> {
+    /// Moves the pointer's register.
+    fn rebase(&mut self, by: i32) {
+        if by == 0 {
+            return;
+        }
+        self.code.travel(by);
+        self.at -= by;
+        self.bounds.0 = self.bounds.0.saturating_sub(by);
+        self.bounds.1 = self.bounds.1.saturating_sub(by);
+        for cell in &mut self.cells {
+            cell.at -= by;
+        }
+    }
+
+    /// Those of two ends that may not be on the tape.
+    fn unsure(&self, (left, right): Bounds) -> (Option<i32>, Option<i32>) {
+        let left = (left < self.bounds.0).then_some(left);
+        let right = (right > self.bounds.1).then_some(right);
+        (left, right)
+    }
+
+    /// Leaves unless all these cells are on the tape.
+    fn check(&mut self, cells: Bounds, exit: Exit) {
+        let (left, right) = self.unsure(cells);
+        if let Some(jump) = self.code.check(left, right, true) {
+            self.leave(jump, exit);
+        }
+        self.bounds.0 = self.bounds.0.min(cells.0);
+        self.bounds.1 = self.bounds.1.max(cells.1);
+    }
+
+    /// Lets a jump lead to code that leaves.
+    fn leave(&mut self, jump: Jump, exit: Exit) {
+        let cells = self.unsaved();
+        self.leaving.push(Leaving { jump, exit, cells });
+    }
+
+    /// The pointer has moved in this direction, but it isn't known how far.
+    fn lose(&mut self, by: i32) {
+        if by < 0 {
+            self.bounds.0 = i32::MAX;
+        } else {
+            self.bounds.1 = i32::MIN;
+        }
+    }
+
+    /// Remembers where the pointer is, because a search will come back to it.
+    fn mark(&mut self) {
+        // Only these keep their values when a function is called.
+        let free = |&i: &usize| self.users[i] == 0;
+        if let Some(i) = (Register::KEPT..Register::COUNT).find(free) {
+            self.code.mark(Register::new(i));
+            self.users[i] = 1;
+            self.began = Some(Register::new(i));
+        }
+    }
+
+    /// Jumps if a cell is 0, or if it isn't. Nothing means that it never does.
+    fn test(&mut self, at: i32, zero: bool) -> Option<Jump> {
+        if let Some(is_zero) = self.is_zero(at) {
+            return (is_zero == zero).then(|| self.code.jump());
+        }
+        match self.value(at, &[]) {
+            Known(_) => None,
+            Held(register, plus) => {
+                let trimmed = self.facts[register.index()].trimmed;
+                Some(self.code.test(register, plus, trimmed, zero))
+            }
+        }
+    }
+}
+
+/// The code for items.
+impl Compiler<'_> {
+    fn items(&mut self, items: &Items) {
+        let mut i = 0;
+        while let Some(&(kind, item)) = items.get(i) {
+            self.tidy();
+            let (to, from) = (self.at + item.to, self.at + item.from);
+            let rest = &items[i + 1..];
+            match kind {
+                Kind::Add => self.add(to, item.plus),
+                Kind::Set => self.put(to, Known(item.plus)),
+                Kind::Mix => self.mix(to, from, item.times, item.plus),
+                Kind::Copy => {
+                    let value = self.value(from, &[]);
+                    self.put_product(to, value, item.times, item.plus);
+                }
+                Kind::If => {
+                    let inside = condition(rest);
+                    let (uses, ..) = self.survey(inside);
+                    self.stay(inside, &uses, to, false, false);
+                    i += inside.len() + 1;
+                }
+                Kind::Rungs | Kind::Down => i += self.ladder(&items[i..]),
+                Kind::Loop => self.inner(item, rest),
+                Kind::Leave => self.stop(to, item.times as i32, item.index, None),
+                Kind::Seek
+                | Kind::SeekAdd
+                | Kind::Return
+                | Kind::Unwind
+                | Kind::Slide
+                | Kind::Resume => self.seek(kind, item, rest),
+                Kind::None | Kind::Fi | Kind::Count | Kind::Carry | Kind::Pull => {
+                    unreachable!("{kind:?} on its own")
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn add(&mut self, at: i32, plus: u32) {
+        match self.value(at, &[]) {
+            Known(number) => self.put(at, Known(number.wrapping_add(plus))),
+            Held(register, more) => self.put(at, Held(register, more.wrapping_add(plus))),
+        }
+    }
+
+    /// `to += from * times + plus`
+    fn mix(&mut self, to: i32, from: i32, times: u32, plus: u32) {
+        match self.value(from, &[]) {
+            Known(number) => self.add(to, number.wrapping_mul(times).wrapping_add(plus)),
+            Held(register, more) => {
+                let plus = more.wrapping_mul(times).wrapping_add(plus);
+                self.mix_in(to, register, times, plus);
+            }
+        }
+    }
+
+    fn mix_in(&mut self, to: i32, from: Register, times: u32, plus: u32) {
+        if times & self.mask == 0 {
+            return self.add(to, plus);
+        }
+        match self.value(to, &[from]) {
+            Known(number) => {
+                let sum = plus.wrapping_add(number);
+                self.put_product(to, Held(from, 0), times, sum);
+            }
+            Held(register, more) => {
+                let sum = self.target(to, &[from, register]);
+                self.code.add_times(sum, register, from, times);
+                self.facts[sum.index()] = Facts::default();
+                self.put(to, Held(sum, more.wrapping_add(plus)));
+            }
+        }
+    }
+
+    /// `to = value * times + plus`
+    fn put_product(&mut self, to: i32, value: Value, times: u32, plus: u32) {
+        let (from, more) = match value {
+            Known(number) => {
+                let sum = number.wrapping_mul(times).wrapping_add(plus);
+                return self.put(to, Known(sum));
+            }
+            Held(register, more) => (register, more),
+        };
+        let plus = more.wrapping_mul(times).wrapping_add(plus);
+        match times & self.mask {
+            0 => self.put(to, Known(plus)),
+            1 => self.put(to, Held(from, plus)),
+            _ => {
+                let product = self.target(to, &[from]);
+                self.code.times(product, from, times);
+                self.facts[product.index()] = Facts::default();
+                self.put(to, Held(product, plus));
+            }
+        }
+    }
+
+    /// A register with just the value of the current cell.
+    fn trimmed(&mut self) -> Register {
+        let at = self.at;
+        self.value(at, &[]);
+        self.own(at);
+        let Held(register, _) = self.value(at, &[]) else {
+            unreachable!("it has a register of its own")
+        };
+        if !self.facts[register.index()].trimmed {
+            self.code.trim(register, register);
+            self.facts[register.index()].trimmed = true;
+        }
+        register
+    }
+
+    /// Runs all levels of a ladder at once. Returns how many items follow the
+    /// first one.
+    fn ladder(&mut self, items: &Items) -> usize {
+        let count = items.iter().take_while(|&&(kind, _)| kind == Kind::Rungs);
+        let count = count.count();
+        let (rungs, most) = (&items[..count], items[count].1.plus);
+        if let Some(number) = self.known(self.at) {
+            let taken = number.min(most);
+            for &(_, item) in rungs {
+                self.add(self.at + item.to, taken.wrapping_mul(item.times));
+            }
+            self.put(self.at, Known(number - taken));
+            return count;
+        }
+        let value = self.trimmed();
+        if !rungs.is_empty() {
+            let taken = self.register(&[value]);
+            self.code.smaller(taken, value, most);
+            self.users[taken.index()] += 1;
+            for &(_, item) in rungs {
+                self.mix_in(self.at + item.to, taken, item.times, 0);
+            }
+            self.users[taken.index()] -= 1;
+        }
+        let value = self.trimmed();
+        self.code.reduce(value, value, most);
+        self.facts[value.index()].nonzero = false;
+        self.put(self.at, Held(value, 0));
+        count
+    }
+
+    /// Leaves if the cell isn't 0. The steps go on with this one, which starts
+    /// with a move.
+    fn stop(&mut self, to: i32, by: i32, step: u32, new: Option<u32>) {
+        self.at = to;
+        if let Some(jump) = self.test(to, false) {
+            let exit = Exit {
+                back: by - to,
+                step,
+                search: None,
+                new,
+            };
+            self.leave(jump, exit);
+        }
+        let dirty = self.find(to).is_some_and(|i| self.cells[i].dirty);
+        self.note(to, Known(0), dirty);
+    }
+}
+
+/// The code for loops and searches.
+impl Compiler<'_> {
+    fn inner(&mut self, item: Item, rest: &Items) {
+        let info = self.inspect(item.index as usize);
+        let to = self.at + item.to;
+        if info.way == Way::Leave {
+            return self.stop(to, item.times as i32, info.start, Some(item.index));
+        }
+        self.at = to;
+        if let Some(uses) = info.stays() {
+            return self.stay(&info.items, uses, to, true, false);
+        }
+        self.flush();
+        self.rebase(to);
+        if goes_back(rest) {
+            self.mark();
+        }
+        if self.is_zero(0) == Some(true) {
+            let cells = self.reach(rest, item.window);
+            return self.check(cells, Exit::at(item.window.step));
+        }
+        let skip = self.test(0, true);
+        let before = self.bounds;
+        if info.way == Way::Call {
+            self.forget();
+            self.code.pass_number(item.index);
+            self.code.call_with_number(self.functions.run);
+            let jump = self.code.arrive();
+            self.left.push(jump);
+            self.bounds = (0, 0);
+        } else {
+            self.wander(&info);
+        }
+        self.join(skip, before, item, rest, None);
+    }
+
+    /// Goes on after a loop or search, also where it was skipped. All cells but
+    /// the current one are unknown then.
+    fn join(
+        &mut self,
+        skip: Option<Jump>,
+        before: Bounds,
+        item: Item,
+        rest: &Items,
+        search: Option<Search>,
+    ) {
+        self.forget();
+        let cells = self.reach(rest, item.window);
+        let exit = Exit {
+            search,
+            ..Exit::at(item.window.step)
+        };
+        let known = before.0 <= cells.0 && cells.1 <= before.1;
+        if known {
+            self.check(cells, exit);
+        }
+        if let Some(skip) = skip {
+            self.code.land(skip);
+            // Only what's true either way.
+            self.bounds.0 = self.bounds.0.max(before.0);
+            self.bounds.1 = self.bounds.1.min(before.1);
+        }
+        self.check(cells, exit);
+        self.note(0, Known(0), false);
+    }
+
+    /// Runs items that only change cells at known distances, unless the cell at
+    /// `tested` is 0. If they're a loop, it does that until it's 0.
+    fn stay(&mut self, items: &Items, uses: &Uses, tested: i32, looped: bool, runs: bool) {
+        let base = self.at;
+        let own = uses.get(tested - base).copied();
+        let ends = looped || own.is_some_and(|cell| cell.end == Some(0));
+        // Some loops always end after one round.
+        let looped = looped && own.is_none_or(|cell| cell.end != Some(0));
+        let zero = if runs {
+            Some(false)
+        } else {
+            self.is_zero(tested)
+        };
+        if zero == Some(true) {
+            return;
+        }
+        // Whatever moves has to do so before the test, so that everything is in
+        // the same place whether the items run or not.
+        if zero.is_none() {
+            self.value(tested, &[]);
+        }
+        for cell in uses.cells.iter().filter(|cell| cell.writes > 0) {
+            if self
+                .known(base + cell.at)
+                .is_none_or(|n| cell.end != Some(n))
+            {
+                self.own(base + cell.at);
+            }
+        }
+        let new = if looped {
+            self.choose(uses, base)
+        } else {
+            Vec::new()
+        };
+        let skip = if zero.is_none() {
+            self.test(tested, true)
+        } else {
+            None
+        };
+        let skipped = self.facts;
+        for &at in &new {
+            self.value(at, &[]);
+        }
+
+        let mut head = self.cells.clone();
+        for (cell, kept) in self.cells.iter_mut().zip(&mut head) {
+            cell.fixed = true;
+            if uses.writes(cell.at - base) {
+                (cell.dirty, kept.dirty) = (true, true);
+                if let Held(register, _) = cell.value
+                    && looped
+                    && cell.at != tested
+                {
+                    self.facts[register.index()] = Facts::default();
+                }
+            }
+        }
+        let register = self.find(tested).and_then(|i| match self.cells[i].value {
+            Held(register, 0) => Some(register),
+            _ => None,
+        });
+        if let Some(register) = register {
+            let facts = &mut self.facts[register.index()];
+            if looped && own.is_some_and(|cell| cell.counted) {
+                if !facts.trimmed {
+                    self.code.trim(register, register);
+                    facts.trimmed = true;
+                }
+            } else if looped && own.is_some_and(|cell| cell.writes > 0) {
+                facts.trimmed = false;
+            }
+            facts.nonzero = true;
+        }
+        if ends && !looped {
+            // It's 0 then, whether the items run or not.
+            for kept in head.iter_mut().filter(|kept| kept.at == tested) {
+                kept.value = Known(0);
+            }
+        }
+        let facts = self.facts;
+        let start = self.code.position();
+        self.items(items);
+        self.at = base;
+        self.restore(&head, &facts);
+        if looped {
+            let known = self.find(tested).is_some();
+            if let Some(jump) = self.test(tested, false) {
+                self.code.land_at(jump, start);
+            }
+            if !known && let Some(i) = self.find(tested) {
+                self.drop(i);
+            }
+        }
+        for &at in &new {
+            if let Some(i) = self.find(at) {
+                self.save(i);
+                self.drop(i);
+            }
+        }
+        if let Some(register) = register {
+            self.facts[register.index()].nonzero = false;
+        }
+        if let Some(skip) = skip {
+            self.code.land(skip);
+            for (facts, before) in self.facts.iter_mut().zip(skipped) {
+                facts.trimmed &= before.trimmed;
+                facts.nonzero &= before.nonzero;
+            }
+        }
+        if ends {
+            let dirty = self.find(tested).is_some_and(|i| self.cells[i].dirty);
+            self.note(tested, Known(0), dirty);
+        }
+    }
+
+    /// Chooses the cells that a loop should have in registers although they
+    /// aren't yet, and makes room for them.
+    fn choose(&mut self, uses: &Uses, base: i32) -> Vec<i32> {
+        let cells = uses.cells.iter().map(|cell| (cell.weight, base + cell.at));
+        let mut new: Vec<_> = cells.filter(|&(_, at)| self.find(at).is_none()).collect();
+        new.sort_unstable_by_key(|&(weight, at)| (Reverse(weight), at));
+        while let Some(&(last, _)) = new.last() {
+            let free = self.users.iter().filter(|&&users| users == 0).count();
+            if free >= new.len() + SPARE {
+                break;
+            }
+            let least = (0..self.cells.len())
+                .filter(|&i| !self.cells[i].fixed && matches!(self.cells[i].value, Held(..)))
+                .map(|i| {
+                    let cell = &self.cells[i];
+                    let weight = uses.get(cell.at - base).map_or(0, |cell| cell.weight);
+                    (weight, cell.used, i)
+                })
+                .min();
+            match least {
+                Some((weight, _, i)) if weight < last => {
+                    self.save(i);
+                    self.drop(i);
+                }
+                _ => {
+                    new.pop();
+                }
+            }
+        }
+        new.into_iter().map(|(_, at)| at).collect()
+    }
+
+    /// Runs a loop that can end somewhere else. The pointer's register is at its
+    /// cell, which isn't 0, and the tape is up to date. That's also so afterwards.
+    fn wander(&mut self, info: &Info) {
+        let items = &info.items[..];
+        let cells = self.reach(items, info.window);
+        let exit = Exit::at(info.window.step);
+        self.check(cells, exit);
+
+        // What a round leaves in registers and the next one needs again stays
+        // there.
+        let (first, ..) = self.survey(items);
+        let last = (0..items.len()).rev().find(|&i| self.wanders(items[i]));
+        let (mut last, _, end) = self.survey(&items[last.map_or(0, |i| i + 1)..]);
+        let end = end + info.shift;
+        last.read(end);
+        let shared = first
+            .cells
+            .iter()
+            .filter(|cell| last.get(cell.at + end).is_some());
+        let mut kept: Vec<_> = shared.map(|cell| (Reverse(cell.weight), cell.at)).collect();
+        kept.sort_unstable();
+        kept.truncate(Register::COUNT - SPARE);
+        let is_kept = |at: i32| kept.iter().any(|&(_, kept)| kept == at);
+        let mut i = 0;
+        while i < self.cells.len() {
+            if is_kept(self.cells[i].at) {
+                i += 1;
+            } else {
+                self.drop(i);
+            }
+        }
+        for &(_, at) in &kept {
+            self.value(at, &[]);
+            self.own(at);
+        }
+        for i in 0..self.cells.len() {
+            let cell = &mut self.cells[i];
+            let Held(register, _) = cell.value else {
+                continue;
+            };
+            let facts = &mut self.facts[register.index()];
+            cell.dirty = last.writes(cell.at + end);
+            facts.trimmed &= !cell.dirty;
+            facts.nonzero = cell.at == 0;
+        }
+
+        self.bounds = cells;
+        let (head, facts) = (self.cells.clone(), self.facts);
+        let start = self.code.position();
+        self.items(items);
+        self.rebase(self.at + info.shift);
+        self.at = 0;
+        if self.is_zero(0) == Some(true) {
+            // There's never another round.
+            self.flush();
+            return;
+        }
+        self.restore(&head, &facts);
+        let known = self.find(0).is_some();
+        let (left, right) = self.unsure(cells);
+        if left.is_none() && right.is_none() {
+            if let Some(jump) = self.test(0, false) {
+                self.code.land_at(jump, start);
+            }
+            self.flush();
+            return;
+        }
+        let done = self.test(0, true);
+        if !known && let Some(i) = self.find(0) {
+            self.drop(i);
+        }
+        if let Some(jump) = self.code.check(left, right, false) {
+            self.code.land_at(jump, start);
+        }
+        let jump = self.code.jump();
+        self.leave(jump, exit);
+        if let Some(done) = done {
+            self.code.land(done);
+        }
+        self.flush();
+    }
+
+    /// Moves along the tape until a cell is 0.
+    fn seek(&mut self, kind: Kind, item: Item, rest: &Items) {
+        let by = item.from;
+        let plus = if kind == Kind::SeekAdd { item.plus } else { 0 };
+        self.flush();
+        self.rebase(self.at + item.to);
+        self.at = 0;
+        if let Some(place) = self.began.take() {
+            self.users[place.index()] = 0;
+            if kind == Kind::Return {
+                // None of the cells up to there is 0.
+                self.forget();
+                self.code.go_beyond(place, by < 0);
+                self.lose(by);
+            }
+        }
+        if goes_back(rest) {
+            self.mark();
+        }
+        if self.is_zero(0) == Some(true) {
+            let cells = self.reach(rest, item.window);
+            return self.check(cells, Exit::at(item.window.step));
+        }
+        let skip = self.test(0, true);
+        let before = self.bounds;
+        if plus != 0 {
+            self.add(0, plus);
+            self.flush();
+        }
+        self.forget();
+        self.search(by, plus);
+        self.lose(by);
+        let search = Search {
+            by,
+            plus,
+            back: item.times as i32,
+            step: item.index,
+        };
+        self.join(skip, before, item, rest, Some(search));
+    }
+
+    /// Goes on with a search after its first cell.
+    fn search(&mut self, by: i32, plus: u32) {
+        let near = by.unsigned_abs() as usize <= MARGIN;
+        let mut found = Vec::new();
+        if plus == 0 {
+            if near {
+                found.extend((0..NEAR).map(|_| self.code.step(by)));
+            }
+            let jump = self.code.jump();
+            self.far.push((jump, by, self.code.position()));
+        } else if near {
+            let start = self.code.position();
+            for _ in 0..NEAR {
+                found.push(self.code.step(by));
+                self.code.change(plus);
+            }
+            let jump = self.code.jump();
+            self.code.land_at(jump, start);
+        } else {
+            self.code.failed = true;
+        }
+        for jump in found {
+            self.code.land(jump);
+        }
+    }
+}

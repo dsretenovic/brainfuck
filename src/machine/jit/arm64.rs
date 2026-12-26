@@ -1,0 +1,507 @@
+//! Machine code for 64-bit ARM processors.
+//!
+//! The compiler works with the names below and leaves the choice of
+//! instructions to this file. A register holds a cell's value in its low bits.
+//! The bits above the size of a cell can be anything, unless it's trimmed.
+
+/// A register for the value of a cell, or for a place on the tape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Register(u8);
+
+impl Register {
+    /// How many there are.
+    pub const COUNT: usize = 19;
+    /// Those from here on keep what they hold when a function is called.
+    pub const KEPT: usize = 14;
+    /// One more, for exchanging two of the others.
+    pub const SPARE: Self = Self(17);
+
+    pub const fn new(index: usize) -> Self {
+        // x0 and x1 are for calls, x16 and x17 for short-lived values. x18
+        // belongs to the system and x19 to x22 are taken, see below.
+        Self(if index < Self::KEPT {
+            index as u8 + 2
+        } else {
+            (index - Self::KEPT) as u8 + 24
+        })
+    }
+
+    pub const fn index(self) -> usize {
+        if self.0 < 16 {
+            self.0 as usize - 2
+        } else {
+            self.0 as usize - 24 + Self::KEPT
+        }
+    }
+}
+
+/// The address of the current cell.
+const POINTER: u32 = 19;
+/// Where the tape begins, and where it has ended.
+const FIRST: u32 = 20;
+const END: u32 = 21;
+/// What the compiled code shares with the rest of the engine.
+const SHARED: u32 = 22;
+/// For values that are only needed for an instruction or two.
+const A: u32 = 16;
+/// Holds 0 when read. As the first number of an addition it's the stack instead.
+const ZERO: u32 = 31;
+
+/// The conditions of conditional jumps.
+const EQUAL: u32 = 0;
+const DIFFERENT: u32 = 1;
+const AT_LEAST: u32 = 2;
+const LESS: u32 = 3;
+
+/// How much of the stack the code needs, for the registers that belong to its
+/// caller.
+const FRAME: i32 = 96;
+
+/// A jump to a place that isn't known yet.
+#[derive(Clone, Copy, Debug)]
+pub struct Jump(usize);
+
+pub struct Assembler {
+    code: Vec<u32>,
+    /// The size of a cell in bytes, as a power of 2.
+    scale: u32,
+    /// Whether a jump was too far for its instruction.
+    pub failed: bool,
+}
+
+/// The parts of a number that one instruction can add: 12 bits, and the 12
+/// bits above.
+const PART: u32 = 0xfff;
+
+impl Assembler {
+    pub fn new(scale: u32) -> Self {
+        Self {
+            code: Vec::with_capacity(1024),
+            scale,
+            failed: false,
+        }
+    }
+
+    pub fn code(&self) -> &[u32] {
+        &self.code
+    }
+
+    /// Where the next instruction goes.
+    pub fn position(&self) -> usize {
+        self.code.len()
+    }
+
+    fn emit(&mut self, instruction: u32) {
+        self.code.push(instruction);
+    }
+
+    /// An instruction with up to three registers.
+    fn with(&mut self, instruction: u32, to: u32, a: u32, b: u32) {
+        self.emit(instruction | b << 16 | a << 5 | to);
+    }
+
+    /// The number as a cell sees it, between minus and plus half its range.
+    fn signed(&self, number: u32) -> i32 {
+        let unused = 32 - (8 << self.scale);
+        ((number << unused) as i32) >> unused
+    }
+
+    fn number(&mut self, to: u32, number: u32) {
+        let (low, high) = (number & 0xffff, number >> 16);
+        if high == 0xffff {
+            self.emit(0x1280_0000 | (!low & 0xffff) << 5 | to);
+        } else if low == 0 && high != 0 {
+            self.emit(0x52a0_0000 | high << 5 | to);
+        } else {
+            self.emit(0x5280_0000 | low << 5 | to);
+            if high != 0 {
+                self.emit(0x72a0_0000 | high << 5 | to);
+            }
+        }
+    }
+
+    fn address(&mut self, to: u32, address: usize) {
+        self.emit(0xd280_0000 | (address as u32 & 0xffff) << 5 | to);
+        for part in 1..4 {
+            let bits = (address as u64 >> (16 * part)) as u32 & 0xffff;
+            if bits != 0 {
+                self.emit(0xf280_0000 | part << 21 | bits << 5 | to);
+            }
+        }
+    }
+
+    /// `to = from + plus`, for places on the tape.
+    fn move_by(&mut self, to: u32, from: u32, plus: i64) {
+        let (instruction, size) = if plus < 0 {
+            (0xd100_0000, plus.unsigned_abs())
+        } else {
+            (0x9100_0000, plus as u64)
+        };
+        if size >= 1 << 24 {
+            // The compiler doesn't go that far.
+            self.failed = true;
+            return;
+        }
+        let (low, high) = (size as u32 & PART, size as u32 >> 12);
+        let mut from = from;
+        if high != 0 {
+            self.emit(instruction | 1 << 22 | high << 10 | from << 5 | to);
+            from = to;
+        }
+        if low != 0 || from != to {
+            self.emit(instruction | low << 10 | from << 5 | to);
+        }
+    }
+
+    fn bytes(&self, cells: i32) -> i64 {
+        i64::from(cells) << self.scale
+    }
+
+    /// A load or store of the cell at this distance. Both numbers say which:
+    /// they're the instructions for distances to the right and to the left.
+    fn access(&mut self, right: u32, left: u32, value: u32, at: i32) {
+        let size = self.scale << 30;
+        let bytes = self.bytes(at);
+        if (0..=i64::from(PART)).contains(&i64::from(at)) {
+            self.emit(right | size | (at as u32) << 10 | POINTER << 5 | value);
+        } else if (-256..256).contains(&bytes) {
+            self.emit(left | size | (bytes as u32 & 0x1ff) << 12 | POINTER << 5 | value);
+        } else {
+            // Stores can have their value in A.
+            let place = Register::SPARE.0.into();
+            self.move_by(place, POINTER, bytes);
+            self.emit(right | size | place << 5 | value);
+        }
+    }
+
+    pub fn load(&mut self, to: Register, at: i32) {
+        self.access(0x3940_0000, 0x3840_0000, to.0.into(), at);
+    }
+
+    pub fn store(&mut self, from: Register, at: i32) {
+        self.access(0x3900_0000, 0x3800_0000, from.0.into(), at);
+    }
+
+    /// Stores the sum of a register and a number.
+    pub fn store_sum(&mut self, from: Register, plus: u32, at: i32) {
+        self.sum(A, from.0.into(), plus);
+        self.access(0x3900_0000, 0x3800_0000, A, at);
+    }
+
+    pub fn store_number(&mut self, number: u32, at: i32) {
+        let value = if number == 0 { ZERO } else { A };
+        if number != 0 {
+            self.number(A, number);
+        }
+        self.access(0x3900_0000, 0x3800_0000, value, at);
+    }
+
+    pub fn set(&mut self, to: Register, number: u32) {
+        self.number(to.0.into(), number);
+    }
+
+    pub fn copy(&mut self, to: Register, from: Register) {
+        self.with(0x2a00_03e0, to.0.into(), 0, from.0.into());
+    }
+
+    fn sum(&mut self, to: u32, from: u32, plus: u32) {
+        let plus = self.signed(plus);
+        let (instruction, size) = if plus < 0 {
+            (0x5100_0000, plus.unsigned_abs())
+        } else {
+            (0x1100_0000, plus as u32)
+        };
+        if size >= 1 << 24 {
+            let number = if to == A || from == A {
+                Register::SPARE.0.into()
+            } else {
+                A
+            };
+            self.number(number, plus as u32);
+            self.with(0x0b00_0000, to, from, number);
+            return;
+        }
+        let (low, high) = (size & PART, size >> 12);
+        let mut from = from;
+        if high != 0 {
+            self.emit(instruction | 1 << 22 | high << 10 | from << 5 | to);
+            from = to;
+        }
+        if low != 0 || from != to {
+            self.emit(instruction | low << 10 | from << 5 | to);
+        }
+    }
+
+    /// `to = from + plus`
+    pub fn add(&mut self, to: Register, from: Register, plus: u32) {
+        self.sum(to.0.into(), from.0.into(), plus);
+    }
+
+    /// `to = sum + from * times`
+    pub fn add_times(&mut self, to: Register, sum: Register, from: Register, times: u32) {
+        self.product(to, sum.0.into(), from, times);
+    }
+
+    /// `to = from * times`
+    pub fn times(&mut self, to: Register, from: Register, times: u32) {
+        self.product(to, ZERO, from, times);
+    }
+
+    fn product(&mut self, to: Register, sum: u32, from: Register, times: u32) {
+        let times = self.signed(times);
+        let (to, from, size) = (to.0.into(), from.0.into(), times.unsigned_abs());
+        let instruction = if times < 0 { 0x4b00_0000 } else { 0x0b00_0000 };
+        if size.is_power_of_two() {
+            let shift = size.trailing_zeros();
+            self.with(instruction | shift << 10, to, sum, from);
+        } else if size > 1 && (size - 1).is_power_of_two() {
+            // Such as 9 times: 8 times and once more.
+            let shift = (size - 1).trailing_zeros();
+            self.with(0x0b00_0000 | shift << 10, A, from, from);
+            self.with(instruction, to, sum, A);
+        } else {
+            self.number(A, times as u32);
+            self.emit(0x1b00_0000 | A << 16 | sum << 10 | from << 5 | to);
+        }
+    }
+
+    /// Clears the bits above the size of a cell.
+    pub fn trim(&mut self, to: Register, from: Register) {
+        match self.scale {
+            0 => self.with(0x5300_1c00, to.0.into(), from.0.into(), 0),
+            1 => self.with(0x5300_3c00, to.0.into(), from.0.into(), 0),
+            _ if to != from => self.copy(to, from),
+            _ => {}
+        }
+    }
+
+    /// `to` is the smaller of a trimmed value and a number.
+    pub fn smaller(&mut self, to: Register, from: Register, number: u32) {
+        self.number(A, number);
+        self.with(0x6b00_0000, ZERO, from.0.into(), A);
+        self.with(0x1a80_0000 | LESS << 12, to.0.into(), from.0.into(), A);
+    }
+
+    /// `to = from - number`, or 0 if that's less. `from` is trimmed, and so is
+    /// the result.
+    pub fn reduce(&mut self, to: Register, from: Register, number: u32) {
+        self.number(A, number);
+        self.with(0x6b00_0000, A, from.0.into(), A);
+        self.with(0x1a80_0000 | LESS << 12, to.0.into(), ZERO, A);
+    }
+}
+
+impl Assembler {
+    fn conditional(&mut self, condition: u32) -> Jump {
+        self.emit(0x5400_0000 | condition);
+        Jump(self.position() - 1)
+    }
+
+    /// Jumps if the sum of a register and a number is 0 for a cell, or if it
+    /// isn't.
+    pub fn test(&mut self, value: Register, plus: u32, trimmed: bool, zero: bool) -> Jump {
+        let mut value = u32::from(value.0);
+        let mut trimmed = trimmed || self.scale == 2;
+        let wanted = plus.wrapping_neg() & (u32::MAX >> (32 - (8 << self.scale)));
+        if wanted != 0 {
+            if trimmed && wanted <= PART {
+                // cmp
+                self.emit(0x7100_001f | wanted << 10 | value << 5);
+                return self.conditional(if zero { EQUAL } else { DIFFERENT });
+            }
+            self.sum(A, value, plus);
+            value = A;
+            trimmed = self.scale == 2;
+        }
+        if trimmed {
+            // cbz or cbnz
+            self.emit(if zero { 0x3400_0000 } else { 0x3500_0000 } | value);
+            return Jump(self.position() - 1);
+        }
+        // tst
+        let mask = if self.scale == 0 {
+            0x7200_1c1f
+        } else {
+            0x7200_3c1f
+        };
+        self.emit(mask | value << 5);
+        self.conditional(if zero { EQUAL } else { DIFFERENT })
+    }
+
+    pub fn jump(&mut self) -> Jump {
+        self.emit(0x1400_0000);
+        Jump(self.position() - 1)
+    }
+
+    /// Lets a jump lead to the next instruction.
+    pub fn land(&mut self, jump: Jump) {
+        self.land_at(jump, self.position());
+    }
+
+    pub fn land_at(&mut self, jump: Jump, position: usize) {
+        let distance = position as i64 - jump.0 as i64;
+        let instruction = &mut self.code[jump.0];
+        let (bits, shift) = if *instruction >> 26 == 0x5 {
+            (26, 0)
+        } else {
+            (19, 5)
+        };
+        if distance.abs() >= 1 << (bits - 1) {
+            self.failed = true;
+        }
+        *instruction |= (distance as u32 & ((1 << bits) - 1)) << shift;
+    }
+}
+
+/// What a search along the tape needs.
+impl Assembler {
+    /// Moves the pointer.
+    pub fn travel(&mut self, by: i32) {
+        self.move_by(POINTER, POINTER, self.bytes(by));
+    }
+
+    /// Moves the pointer and looks at the cell there. The jump is taken if it's 0.
+    pub fn step(&mut self, by: i32) -> Jump {
+        let bytes = self.bytes(by);
+        if (-256..256).contains(&bytes) {
+            let size = self.scale << 30;
+            self.emit(0x3840_0c00 | size | (bytes as u32 & 0x1ff) << 12 | POINTER << 5 | A);
+        } else {
+            self.travel(by);
+            self.access(0x3940_0000, 0x3840_0000, A, 0);
+        }
+        self.emit(0x3400_0000 | A);
+        Jump(self.position() - 1)
+    }
+
+    /// Adds to the cell that [`Assembler::step`] has just looked at.
+    pub fn change(&mut self, plus: u32) {
+        self.sum(A, A, plus);
+        self.access(0x3900_0000, 0x3800_0000, A, 0);
+    }
+
+    /// Jumps if a cell at one of these distances isn't on the tape, or the other
+    /// way round only if both are. Nothing instead of a distance means that it
+    /// surely is.
+    pub fn check(&mut self, left: Option<i32>, right: Option<i32>, outside: bool) -> Option<Jump> {
+        let mut place = |distance: i32, spare: u32| {
+            if distance == 0 {
+                return POINTER;
+            }
+            self.move_by(spare, POINTER, self.bytes(distance));
+            spare
+        };
+        let condition = match (left, right) {
+            (None, None) => return None,
+            (None, Some(right)) => {
+                let right = place(right, A);
+                self.with(0xeb00_0000, ZERO, right, END);
+                AT_LEAST
+            }
+            (Some(left), None) => {
+                let left = place(left, A);
+                self.with(0xeb00_0000, ZERO, left, FIRST);
+                LESS
+            }
+            (Some(left), Some(right)) => {
+                let left = place(left, A);
+                let right = place(right, Register::SPARE.0.into());
+                self.with(0xeb00_0000, ZERO, left, FIRST);
+                // If that's fine, compare the other one. Otherwise act as if it
+                // was at the end.
+                self.with(0xfa40_0000 | AT_LEAST << 12 | 0x2, 0, right, END);
+                AT_LEAST
+            }
+        };
+        // Conditions come in pairs that mean the opposite of each other.
+        Some(self.conditional(if outside { condition } else { condition ^ 1 }))
+    }
+
+    /// Remembers where the pointer is.
+    pub fn mark(&mut self, to: Register) {
+        self.with(0xaa00_03e0, to.0.into(), 0, POINTER);
+    }
+
+    /// Moves the pointer to a place, if that's further to the left or right.
+    pub fn go_beyond(&mut self, place: Register, left: bool) {
+        let place = place.0.into();
+        self.with(0xeb00_0000, ZERO, place, POINTER);
+        let condition = if left { LESS } else { AT_LEAST };
+        self.with(0x9a80_0000 | condition << 12, POINTER, place, POINTER);
+    }
+}
+
+/// Going from the engine to compiled code, and back.
+impl Assembler {
+    /// The first instructions. The function gets the addresses of the current
+    /// cell, the first one, the one after the last and what's shared.
+    pub fn enter(&mut self) {
+        // stp x29, x30, [sp, #-FRAME]! and mov x29, sp
+        self.emit(0xa980_7bfd | ((-FRAME / 8) as u32 % 128) << 15);
+        self.emit(0x9100_03fd);
+        for pair in 0..5 {
+            let (a, b) = (19 + 2 * pair, 20 + 2 * pair);
+            self.emit(0xa900_03e0 | (2 + 2 * pair) << 15 | b << 10 | a);
+        }
+        for (argument, to) in [POINTER, FIRST, END, SHARED].into_iter().enumerate() {
+            self.with(0xaa00_03e0, to, 0, argument as u32);
+        }
+    }
+
+    /// Returns where the pointer is.
+    pub fn finish(&mut self) {
+        self.with(0xaa00_03e0, 0, 0, POINTER);
+        self.exit();
+    }
+
+    /// Returns what the last function returned.
+    pub fn exit(&mut self) {
+        for pair in 0..5 {
+            let (a, b) = (19 + 2 * pair, 20 + 2 * pair);
+            self.emit(0xa940_03e0 | (2 + 2 * pair) << 15 | b << 10 | a);
+        }
+        // ldp x29, x30, [sp], #FRAME and ret
+        self.emit(0xa8c0_7bfd | ((FRAME / 8) as u32 % 128) << 15);
+        self.emit(0xd65f_03c0);
+    }
+
+    fn call(&mut self, function: usize) {
+        self.address(A, function);
+        self.emit(0xd63f_0000 | A << 5);
+    }
+
+    pub fn pass_number(&mut self, number: u32) {
+        self.number(2, number);
+    }
+
+    /// Calls a function with what's shared, the pointer and the number that has
+    /// just been passed.
+    pub fn call_with_number(&mut self, function: usize) {
+        self.with(0xaa00_03e0, 0, 0, SHARED);
+        self.with(0xaa00_03e0, 1, 0, POINTER);
+        self.call(function);
+    }
+
+    fn jump_if_nothing(&mut self) -> Jump {
+        // cbz x0
+        self.emit(0xb400_0000);
+        Jump(self.position() - 1)
+    }
+
+    /// Lets a function move the pointer. It gets the place, how far to go at
+    /// once, in cells, and both ends of the tape.
+    pub fn call_to_travel(&mut self, function: usize, by: i32) {
+        self.with(0xaa00_03e0, 0, 0, POINTER);
+        self.number(1, by as u32);
+        self.with(0xaa00_03e0, 2, 0, FIRST);
+        self.with(0xaa00_03e0, 3, 0, END);
+        self.call(function);
+        self.with(0xaa00_03e0, POINTER, 0, 0);
+    }
+
+    /// Takes the pointer from the last function. The jump is taken if that's 0.
+    pub fn arrive(&mut self) -> Jump {
+        self.with(0xaa00_03e0, POINTER, 0, 0);
+        self.jump_if_nothing()
+    }
+}

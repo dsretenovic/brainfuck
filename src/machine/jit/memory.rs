@@ -1,0 +1,144 @@
+//! Memory for machine code, which can be written or run, but not both at the
+//! same time.
+
+use std::ffi::{c_int, c_void};
+use std::ptr;
+
+unsafe extern "C" {
+    fn mmap(
+        at: *mut c_void,
+        size: usize,
+        protection: c_int,
+        flags: c_int,
+        file: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(at: *mut c_void, size: usize) -> c_int;
+}
+
+const READ: c_int = 1;
+const WRITE: c_int = 2;
+const RUN: c_int = 4;
+const PRIVATE: c_int = 2;
+
+/// One block that fills up from start to end.
+pub struct Memory {
+    start: *mut u8,
+    used: usize,
+}
+
+impl Memory {
+    /// The system only provides the part that's used.
+    const SIZE: usize = 32 << 20;
+
+    pub fn new() -> Option<Self> {
+        // SAFETY: this asks for new memory and changes no other.
+        let start = unsafe {
+            mmap(
+                ptr::null_mut(),
+                Self::SIZE,
+                system::PROTECTION,
+                PRIVATE | system::FLAGS,
+                -1,
+                0,
+            )
+        };
+        (start.addr() != usize::MAX).then_some(Self {
+            start: start.cast(),
+            used: 0,
+        })
+    }
+
+    /// Adds code and returns where it is, if there's room.
+    pub fn add(&mut self, code: &[u32]) -> Option<usize> {
+        let size = size_of_val(code);
+        if size > Self::SIZE - self.used {
+            return None;
+        }
+        // SAFETY: the code fits, and none runs while it's added: whoever calls
+        // this is part of the engine.
+        unsafe {
+            let place = self.start.add(self.used);
+            system::allow(self.start, WRITE);
+            ptr::copy_nonoverlapping(code.as_ptr().cast(), place, size);
+            system::allow(self.start, RUN);
+            system::renew(place, size);
+            // Each piece begins with a new line of the processor's cache.
+            self.used = (self.used + size).next_multiple_of(64).min(Self::SIZE);
+            Some(place.addr())
+        }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: nothing runs in it any more.
+        unsafe { munmap(self.start.cast(), Self::SIZE) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use super::{READ, RUN, WRITE, c_int, c_void};
+
+    unsafe extern "C" {
+        fn pthread_jit_write_protect_np(protected: c_int);
+        fn sys_icache_invalidate(start: *mut c_void, size: usize);
+    }
+
+    pub const PROTECTION: c_int = READ | WRITE | RUN;
+    /// `MAP_ANON` and `MAP_JIT`.
+    pub const FLAGS: c_int = 0x1000 | 0x800;
+
+    /// Lets this thread either write the code or run it.
+    pub unsafe fn allow(_: *mut u8, what: c_int) {
+        unsafe { pthread_jit_write_protect_np(c_int::from(what == RUN)) }
+    }
+
+    /// Makes the processor read this code again.
+    pub unsafe fn renew(start: *mut u8, size: usize) {
+        unsafe { sys_icache_invalidate(start.cast(), size) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod system {
+    use std::arch::asm;
+
+    use super::{Memory, READ, WRITE, c_int, c_void};
+
+    unsafe extern "C" {
+        fn mprotect(at: *mut c_void, size: usize, protection: c_int) -> c_int;
+    }
+
+    pub const PROTECTION: c_int = READ | WRITE;
+    /// `MAP_ANONYMOUS`
+    pub const FLAGS: c_int = 0x20;
+
+    /// Lets the process either write the code or run it.
+    pub unsafe fn allow(start: *mut u8, what: c_int) {
+        let done = unsafe { mprotect(start.cast(), Memory::SIZE, READ | what) };
+        assert_eq!(done, 0, "the system doesn't allow machine code");
+    }
+
+    /// Makes the processor read this code again.
+    pub unsafe fn renew(start: *mut u8, size: usize) {
+        // SAFETY: these instructions only write what's in the caches back to
+        // memory and forget it.
+        unsafe {
+            let sizes: usize;
+            asm!("mrs {}, ctr_el0", out(reg) sizes);
+            let end = start.addr() + size;
+            let line = 4 << (sizes >> 16 & 15);
+            for at in (start.addr() & !(line - 1)..end).step_by(line) {
+                asm!("dc cvau, {}", in(reg) at);
+            }
+            asm!("dsb ish");
+            let line = 4 << (sizes & 15);
+            for at in (start.addr() & !(line - 1)..end).step_by(line) {
+                asm!("ic ivau, {}", in(reg) at);
+            }
+            asm!("dsb ish", "isb");
+        }
+    }
+}

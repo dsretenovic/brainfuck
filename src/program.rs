@@ -235,6 +235,8 @@ pub struct Patience {
     /// How many more steps to count than there are. Working out even the
     /// smallest loop takes a while, because that code has to be loaded first.
     pub extra: u32,
+    /// How many times a loop has to go around before it's compiled.
+    pub rounds: u32,
 }
 
 impl Default for Patience {
@@ -243,6 +245,7 @@ impl Default for Patience {
             steps: 1024,
             times: 32,
             extra: 256,
+            rounds: 256,
         }
     }
 }
@@ -549,6 +552,7 @@ impl<'a> Program<'a> {
             steps,
             times,
             extra,
+            ..
         } = self.patience;
         let worth =
             |ran: u64, length: usize| ran >= (length as u64 + u64::from(extra)) * u64::from(times);

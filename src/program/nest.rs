@@ -74,7 +74,7 @@ const KIND_BITS: usize = 5;
 
 impl Kind {
     /// Whether it changes a cell and leaves the pointer alone.
-    fn is_straight(self) -> bool {
+    pub fn is_straight(self) -> bool {
         matches!(self, Self::Add | Self::Set | Self::Mix | Self::Copy)
     }
 

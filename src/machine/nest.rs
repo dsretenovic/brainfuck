@@ -10,6 +10,7 @@ mod wide;
 use std::cell::{Cell as Changing, OnceCell};
 
 use super::Cell;
+use super::jit::{self, Jit, Way};
 use crate::program::nest::{Block, CARRIED, COUNTED, ITEMS, Item, Kind, Nest, Window, shape};
 use crate::program::{LOCAL_CELLS, Program};
 pub(super) use wide::far_bytes;
@@ -24,23 +25,34 @@ const MEMORY_BITS: u32 = 12;
 
 /// What all routines of a program share.
 pub(super) struct Shared<'a, C> {
-    program: &'a Program<'a>,
+    pub program: &'a Program<'a>,
     /// Where the steps take over.
     pub pointer: usize,
     pub step: usize,
-    /// What loops have done before: which loop, and its cells before and after.
-    pub memory: Memory<C>,
+    /// The first cell of the tape and how many there are, and all routines. Only
+    /// machine code needs to find them here.
+    pub tape: (*mut C, usize),
+    pub all: *const [Routines<C>],
+    pub learned: Learned<C>,
 }
 
-type Memory<C> = Vec<(usize, Cells<C>, Cells<C>)>;
+/// What a program's loops have left behind for later.
+#[derive(Default)]
+pub(super) struct Learned<C> {
+    /// What they have done before: which loop, and its cells before and after.
+    memory: Vec<(usize, Cells<C>, Cells<C>)>,
+    pub jit: Jit,
+}
 
 impl<'a, C: Cell> Shared<'a, C> {
-    pub fn new(program: &'a Program, memory: Memory<C>) -> Self {
+    pub fn new(program: &'a Program, learned: Learned<C>) -> Self {
         Self {
             program,
             pointer: 0,
             step: 0,
-            memory,
+            tape: (std::ptr::null_mut(), 0),
+            all: &[],
+            learned,
         }
     }
 }
@@ -63,7 +75,29 @@ pub(super) struct Routines<C> {
     table: OnceCell<Box<Table>>,
     /// How many rounds the steps still have to watch it, if it may repeat itself.
     pub trials: Changing<u32>,
+    /// How many more rounds to wait before it's compiled. Nothing without a JIT.
+    rounds: Option<Changing<u32>>,
+    /// Its machine code.
+    code: Changing<usize>,
+    /// How often that code has left because of a loop that was new, and how often
+    /// that may happen before it's compiled again.
+    new: Changing<u32>,
+    limit: Changing<u32>,
+    state: Changing<State>,
     nest: Nest,
+}
+
+/// How a loop's routine was chosen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    /// It wasn't, because the loop has never run.
+    New,
+    /// It does all the work.
+    Plain,
+    /// It finds out whether there's something better.
+    Trying,
+    /// It has found something better.
+    Better,
 }
 
 /// The effect of some rounds of a counted loop on each of its cells: how many
@@ -124,7 +158,8 @@ unsafe fn choose<C: Cell>(
 }
 
 impl<C: Cell> Routines<C> {
-    pub fn new(nest: &Nest) -> Self {
+    /// A loop is compiled after this many rounds, if it can be.
+    pub fn new(nest: &Nest, rounds: Option<u32>) -> Self {
         Self {
             routine: Changing::new(choose),
             plain: Changing::new(choose),
@@ -134,7 +169,50 @@ impl<C: Cell> Routines<C> {
             hits: Changing::new(0),
             table: OnceCell::new(),
             trials: Changing::new(if nest.repeats { super::TRIAL } else { 0 }),
+            rounds: rounds.map(Changing::new),
+            code: Changing::new(0),
+            new: Changing::new(0),
+            limit: Changing::new(rounds.map_or(0, |rounds| 1.max(rounds / 32))),
+            state: Changing::new(State::New),
             nest: nest.clone(),
+        }
+    }
+
+    /// How another loop's machine code should run this one.
+    pub fn way(&self) -> Way {
+        match self.state.get() {
+            State::New => Way::Leave,
+            State::Better => Way::Call,
+            State::Trying | State::Plain => Way::Compile,
+        }
+    }
+
+    /// Turns the loop into machine code, or settles for the best routine there
+    /// is without it.
+    fn compile(&self, all: &[Self], shared: &mut Shared<C>) {
+        let plain = if let Some(code) = jit::compile(shared, all, self.nest.id) {
+            self.code.set(code);
+            native
+        } else {
+            routine(self.nest.shape).unwrap_or(any)
+        };
+        self.plain.set(plain);
+        if self.state.get() == State::Plain {
+            self.routine.set(plain);
+        }
+    }
+
+    /// Notes that the loop's machine code has left because of one that it was
+    /// compiled without.
+    pub fn found_new(&self, new: &Self, all: &[Self], shared: &mut Shared<C>) {
+        if new.state.get() == State::New {
+            new.choose(shared.tape.1);
+        }
+        self.new.set(self.new.get() + 1);
+        if self.new.get() >= self.limit.get() {
+            self.new.set(0);
+            self.limit.set(self.limit.get().saturating_mul(2));
+            self.compile(all, shared);
         }
     }
 
@@ -145,19 +223,24 @@ impl<C: Cell> Routines<C> {
             stand_aside
         } else if nest.is_hunt() {
             hunt
+        } else if self.rounds.is_some() {
+            warm
         } else {
             routine(nest.shape).unwrap_or(any)
         };
         let left = nest.local().filter(|_| fits && cells >= LOCAL_CELLS);
-        let routine = if left.is_some() {
-            watch
+        let (routine, state) = if left.is_some() {
+            (watch as Routine<C>, State::Trying)
         } else if fits && nest.retraces() {
-            retrace
+            (retrace as _, State::Trying)
         } else if fits && nest.counted().is_some() {
-            count_down
+            (count_down as _, State::Trying)
+        } else if !fits || nest.is_hunt() {
+            (plain, State::Better)
         } else {
-            plain
+            (plain, State::Plain)
         };
+        self.state.set(state);
         self.routine.set(routine);
         self.plain.set(plain);
         self.left.set(left.unwrap_or(0));
@@ -181,10 +264,17 @@ impl<C: Cell> Routines<C> {
         if worth {
             self.runs.set(0);
             self.routine.set(better);
+            self.state.set(State::Better);
         } else if runs > REVIEW {
-            self.routine.set(self.plain.get());
+            self.give_up();
         }
         worth
+    }
+
+    /// Lets the plain routine do the work from now on.
+    fn give_up(&self) {
+        self.routine.set(self.plain.get());
+        self.state.set(State::Plain);
     }
 
     /// Runs the loop until its cell is 0, starting with a cell that isn't.
@@ -200,16 +290,19 @@ impl<C: Cell> Routines<C> {
         // SAFETY: the pointer is on the tape, and so is every cell a routine
         // touches: it checks the window of each stretch before it starts it,
         // and `new` made sure that a window is never longer than the tape.
-        unsafe {
-            (self.routine.get())(
-                &self.nest,
-                all,
-                cells.as_mut_ptr(),
-                cells.len(),
-                pointer,
-                shared,
-            )
-        }
+        unsafe { self.enter(all, cells.as_mut_ptr(), cells.len(), pointer, shared) }
+    }
+
+    /// The same without looking whether the pointer is on the tape.
+    pub unsafe fn enter(
+        &self,
+        all: &[Self],
+        cells: *mut C,
+        len: usize,
+        pointer: usize,
+        shared: &mut Shared<C>,
+    ) -> usize {
+        unsafe { (self.routine.get())(&self.nest, all, cells, len, pointer, shared) }
     }
 }
 
@@ -236,9 +329,10 @@ unsafe fn watch<C: Cell>(
         if first <= len - LOCAL_CELLS {
             let before = &*cells.add(first).cast::<Cells<C>>();
             let steps = || super::steps_taken(shared.program, nest, before, pointer - first);
-            if this.judge(remember, REMEMBER, steps) && shared.memory.is_empty() {
+            let memory = &mut shared.learned.memory;
+            if this.judge(remember, REMEMBER, steps) && memory.is_empty() {
                 let nothing = [C::default(); LOCAL_CELLS];
-                shared.memory = vec![(0, nothing, nothing); 1 << MEMORY_BITS];
+                *memory = vec![(0, nothing, nothing); 1 << MEMORY_BITS];
             }
         }
         (this.plain.get())(nest, all, cells, len, pointer, shared)
@@ -268,7 +362,7 @@ unsafe fn remember<C: Cell>(
         if runs == REVIEW {
             this.runs.set(0);
             if this.hits.replace(0) < REVIEW / 2 {
-                this.routine.set(this.plain.get());
+                this.give_up();
             }
         }
         // Low bytes are enough to choose an entry. All of every cell, and the
@@ -276,7 +370,7 @@ unsafe fn remember<C: Cell>(
         let id = nest.id + 1;
         let bits = u64::from_le_bytes(before.map(Cell::low_byte)) ^ id as u64;
         let hash = (bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - MEMORY_BITS)) as usize;
-        let entry = shared.memory.get_unchecked(hash);
+        let entry = shared.learned.memory.get_unchecked(hash);
         if entry.0 == id && entry.1 == before {
             *block = entry.2;
             this.hits.set(this.hits.get() + 1);
@@ -284,7 +378,7 @@ unsafe fn remember<C: Cell>(
         }
         let at = (this.plain.get())(nest, all, cells, len, pointer, shared);
         if at != LEFT {
-            shared.memory[hash] = (id, before, *block);
+            shared.learned.memory[hash] = (id, before, *block);
         }
         at
     }
@@ -345,7 +439,9 @@ unsafe fn retrace<C: Cell>(
         if runs == REVIEW {
             this.runs.set(0);
             if this.hits.replace(0) < REVIEW / 8 {
-                this.routine.set(this.plain.get());
+                this.give_up();
+            } else {
+                this.state.set(State::Better);
             }
         }
         if left == C::default() {
@@ -942,8 +1038,63 @@ pub(super) fn block<C: Cell>(
     }
 }
 
+/// Runs a loop's machine code.
+unsafe fn native<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe {
+        let code = all.get_unchecked(nest.id).code.get();
+        jit::enter(code, all, cells, len, pointer, shared)
+    }
+}
+
+/// Runs a loop item by item until it has gone around often enough to compile it.
+unsafe fn warm<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe {
+        let this = all.get_unchecked(nest.id);
+        let mut at = pointer;
+        if let Some(rounds) = &this.rounds
+            && rounds.get() > 0
+        {
+            at = one_by_one::<C, true>(nest, all, cells, len, pointer, shared);
+            if at == LEFT || rounds.get() > 0 {
+                return at;
+            }
+        }
+        // It isn't done yet.
+        this.compile(all, shared);
+        (this.plain.get())(nest, all, cells, len, at, shared)
+    }
+}
+
 /// Runs a nest whose shape has no routine of its own, item by item.
 unsafe fn any<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe { one_by_one::<C, false>(nest, all, cells, len, pointer, shared) }
+}
+
+/// Does all rounds of a nest item by item, or only as many as it has to go
+/// around before it's compiled.
+#[inline(always)]
+unsafe fn one_by_one<C: Cell, const COUNTED: bool>(
     nest: &Nest,
     all: &[Routines<C>],
     cells: *mut C,
@@ -982,7 +1133,14 @@ unsafe fn any<C: Cell>(
             }
             r.pointer = r.pointer.wrapping_add_signed(nest.shift as isize);
             let held = if counts { r.carried[0] } else { 0 };
-            let done = (*r.cell(0)).plus(held) == C::default();
+            let mut done = (*r.cell(0)).plus(held) == C::default();
+            if COUNTED
+                && !done
+                && let Some(rounds) = &all.get_unchecked(nest.id).rounds
+            {
+                rounds.set(rounds.get() - 1);
+                done = rounds.get() == 0;
+            }
             if done || !r.fits(nest.window) {
                 for (i, kind) in moves {
                     if *kind == Kind::Pull {
