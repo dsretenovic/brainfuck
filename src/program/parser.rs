@@ -53,7 +53,7 @@ impl Last {
 struct Open {
     step: usize,
     offset: usize,
-    /// How far all moves before it lead.
+    /// How far the moves before it lead.
     moved: i64,
 }
 
@@ -61,10 +61,11 @@ struct Open {
 pub(super) struct Parser<'a, const OFFSETS: bool> {
     program: Program<'a>,
     open: Vec<Open>,
-    /// How far all moves lead so far.
+    /// How far the moves lead so far, without those in loops that have ended.
     moved: i64,
-    /// The end of the last loop that can end at another cell than it began.
-    moving: usize,
+    /// The ends of the last loops that can end to the left and to the right of the
+    /// cell where they began.
+    moving: (usize, usize),
     unmatched: Vec<Unmatched>,
     transfer: Transfer,
     offsets: Vec<usize>,
@@ -85,7 +86,7 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
             // somewhere else.
             open: Vec::with_capacity(64),
             moved: 0,
-            moving: 0,
+            moving: (0, 0),
             unmatched: Vec::new(),
             transfer: Transfer {
                 adds: Vec::with_capacity(16),
@@ -225,7 +226,8 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
                 });
                 Action::Open {
                     end: 0,
-                    moves: false,
+                    left: false,
+                    right: false,
                 }
             }
             b']' => {
@@ -278,10 +280,16 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
         let action = Action::Close(index(start));
         self.push(Step { by: stride, action }, offset);
         let program = &mut self.program;
-        let moves = self.moved != open.moved || self.moving > start;
-        if moves {
-            self.moving = end;
+        let left = self.moved < open.moved || self.moving.0 > start;
+        let right = self.moved > open.moved || self.moving.1 > start;
+        if left {
+            self.moving.0 = end;
         }
+        if right {
+            self.moving.1 = end;
+        }
+        // It can go around any number of times, or not at all.
+        self.moved = open.moved;
         if let Some(change) = change
             && stride != 0
         {
@@ -297,7 +305,7 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
                 Action::Transfer(index(program.transfers.len() - 1))
             });
         } else {
-            program.end_loop(start, end, moves);
+            program.end_loop(start, end, (left, right));
         }
         Last::NOTHING
     }

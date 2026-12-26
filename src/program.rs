@@ -55,9 +55,9 @@ pub enum Action {
     Output,
     /// `,`
     Input,
-    /// `[`: when the cell is 0, continue after the `]` at this index. A round of
-    /// it or of a loop in it may end at another cell than it began.
-    Open { end: u32, moves: bool },
+    /// `[`: when the cell is 0, continue after the `]` at this index. A round may
+    /// end to the left or to the right of the cell where it began.
+    Open { end: u32, left: bool, right: bool },
     /// Add, then move and test the closing bracket in one step.
     AddClose { start: u32, amount: u32, shift: i16 },
     /// `[` of a loop that one routine can run.
@@ -352,7 +352,7 @@ impl<'a> Program<'a> {
 
     /// Prepares a loop without a shortcut.
     #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
-    fn end_loop(&mut self, start: usize, end: usize, moves: bool) {
+    fn end_loop(&mut self, start: usize, end: usize, (left, right): (bool, bool)) {
         let stride = self.steps[end].by;
         self.steps[start].action = match self.steps[start + 1..end] {
             [
@@ -370,7 +370,8 @@ impl<'a> Program<'a> {
             },
             _ => Action::Open {
                 end: index(end),
-                moves,
+                left,
+                right,
             },
         };
         if let Action::Add(amount) = self.steps[end - 1].action

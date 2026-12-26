@@ -33,6 +33,8 @@ pub(super) struct Shared<'a, 'i, C> {
     /// The first cell of the tape and how many there are, and all routines. Only
     /// machine code needs to find them here.
     pub tape: (*mut C, usize),
+    /// How many of the last cells of the tape a draft leaves to the steps.
+    pub last: usize,
     pub all: *const [Routines<C>],
     pub learned: Learned<C>,
 }
@@ -65,6 +67,7 @@ impl<'a, 'i, C: Cell> Shared<'a, 'i, C> {
             pointer: 0,
             step: 0,
             tape: (std::ptr::null_mut(), 0),
+            last: 0,
             all: &[],
             learned,
         }

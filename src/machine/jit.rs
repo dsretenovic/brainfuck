@@ -119,8 +119,10 @@ pub struct Draft {
     code: usize,
     /// The steps it's for.
     steps: Range<usize>,
+    /// How many of the last cells of the tape it isn't for.
+    last: usize,
     /// Where it can be entered, by step from the first one on.
-    places: Vec<u32>,
+    places: Vec<draft::Entry>,
     /// The part that calls such a routine.
     round: usize,
     loops: Vec<draft::Loop>,
@@ -151,13 +153,20 @@ impl Draft {
         steps: Range<usize>,
     ) -> Option<Self> {
         let (program, wrap) = (shared.program, tape.wrap);
+        // Most programs never get there.
+        let last = match tape.cells.len() {
+            _ if wrap => 0,
+            len => (len / 16).min(64),
+        };
         let (code, draft) = shared.learned.jit.memory()?.add(|room| {
             let functions = functions::<C>();
-            draft::Draft::new(program, steps.clone(), &functions, scale::<C>(), wrap, room)
+            let ends = (last, wrap);
+            draft::Draft::new(program, steps.clone(), &functions, scale::<C>(), ends, room)
         })?;
         let mut new = Self {
             code,
             steps,
+            last,
             places: draft.places,
             round: draft.round,
             counts: Vec::with_capacity(draft.loops.len()),
@@ -356,7 +365,7 @@ impl Draft {
         let Some(memory) = &mut jit.memory else {
             return;
         };
-        let place = |step: usize| self.places[step - self.steps.start] as usize;
+        let place = |step: usize| self.places[step - self.steps.start].at as usize;
         let round = place(nest.start + 1);
         let address = self.code + size_of::<u32>() * round;
         let round = Round {
@@ -385,19 +394,26 @@ impl Draft {
         shared: &mut Shared<C>,
     ) -> Result<Ran, Stop> {
         let entry = self.places[place.step - self.steps.start];
-        if entry == draft::NOWHERE {
-            return Ok(Ran::Steps(place));
-        }
         let len = cells.len();
+        if entry.at == draft::NOWHERE.at {
+            return Ok(Ran::Steps(Place { left: 1, ..place }));
+        }
+        if place.pointer as i64 + i64::from(entry.room) >= len as i64 {
+            return Ok(Ran::Steps(Place {
+                left: AT_THE_END,
+                ..place
+            }));
+        }
         let cells = cells.as_mut_ptr();
         shared.tape = (cells, len);
+        shared.last = self.last;
         shared.all = all;
         // SAFETY: the pointer is on the tape, and the code keeps to that and
         // its margins.
         let end = unsafe {
             let code = std::mem::transmute::<usize, DraftCode<C>>(self.code);
-            let (first, end) = (cells, cells.add(len));
-            let entry = self.code + size_of::<u32>() * entry as usize;
+            let (first, end) = (cells, cells.add(len - self.last));
+            let entry = self.code + size_of::<u32>() * entry.at as usize;
             let room = shared.io.room;
             let counters = self.counters.as_mut_ptr();
             code(
@@ -429,6 +445,7 @@ impl Draft {
             Ran::Steps(Place {
                 pointer,
                 step,
+                left: 1,
                 ..place
             })
         })
@@ -448,6 +465,8 @@ pub fn exits(nest: &Nest, program: &Program) -> u32 {
 
 /// How many steps take as long as to leave the code.
 const EXIT: u64 = 1024;
+/// How many steps to run at the end of the tape before the draft may go on.
+const AT_THE_END: u32 = 256;
 /// How many steps of a draft take as long as to call the routine of a loop.
 const CALL: u64 = 50;
 /// How many steps even the smallest loop counts as if it's compiled.
@@ -548,6 +567,11 @@ unsafe extern "C" fn round<C: Cell>(shared: *mut Shared<C>, pointer: *mut C, nes
         match all[nest as usize].round(all, tape, at, shared) {
             None => std::ptr::without_provenance_mut(1),
             Some(LEFT) => std::ptr::null_mut(),
+            Some(at) if at + shared.last >= len => {
+                shared.pointer = at;
+                shared.step = shared.program.nests[nest as usize].end + 1;
+                std::ptr::null_mut()
+            }
             Some(at) => cells.add(at),
         }
     }

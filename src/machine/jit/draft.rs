@@ -5,8 +5,11 @@
 //! times, so it's worth it long before working out the loops is. Steps that get
 //! to an end of the tape are up to the engine, which goes on from there.
 //!
-//! Every cell that the pointer has been at is on the tape. So the code only has
-//! to check that where a step goes further than those before it.
+//! Every cell that the pointer has been at is on the tape, and so are all between
+//! two of them. The code only has to check that where a step goes further. The
+//! last cells of the tape are up to the engine as well, except on a short one.
+//! Then each check to the right also holds for that many more cells, and most
+//! steps need none.
 //!
 //! Each loop counts how often it goes around. That tells which loops are worth
 //! more than a draft.
@@ -21,8 +24,20 @@ use crate::program::{Action, Program, Step};
 pub const ELSEWHERE: u32 = u32::MAX;
 /// Added to the step if a loop's counter is over.
 pub const OVER: u32 = 1 << 31;
-/// Where the code can't be entered.
-pub const NOWHERE: u32 = u32::MAX;
+/// Where the code can be entered.
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub at: u32,
+    /// How many cells there have to be on the tape after the current one. The
+    /// code won't check that any more.
+    pub room: i32,
+}
+
+/// For a step where it can't be entered.
+pub const NOWHERE: Entry = Entry {
+    at: u32::MAX,
+    room: 0,
+};
 
 /// How many cells a search looks at before it calls a function.
 const NEAR: usize = 4;
@@ -35,7 +50,7 @@ const OTHER: Register = Register::new(0);
 /// What's known about the code.
 pub struct Draft {
     /// Where it can be entered, by step from the first one on.
-    pub places: Vec<u32>,
+    pub places: Vec<Entry>,
     /// All loops, in order.
     pub loops: Vec<Loop>,
     /// The part that lets a loop's routine run what's left of the loop.
@@ -63,9 +78,11 @@ pub struct Loop {
 #[derive(Clone, Copy)]
 enum Known {
     Number(u32),
-    /// It's in `VALUE`, and so are other bits unless it's trimmed.
+    /// It's in `VALUE`, and so are other bits unless it's trimmed. It may also be
+    /// known that it isn't 0.
     There {
         trimmed: bool,
+        some: bool,
     },
 }
 
@@ -79,16 +96,38 @@ struct Parts {
     round: usize,
 }
 
-/// The first and the last of some cells, by their distance from the pointer.
-type Window = (i32, i32);
+/// Which cells are on the tape for sure, by their distance from the pointer.
+#[derive(Clone, Copy)]
+struct Window {
+    /// The first and the last one that the pointer has been at.
+    left: i32,
+    right: i32,
+    /// The last one that's there because the pointer isn't at one of the last
+    /// cells of the tape.
+    room: i32,
+}
+
+impl Window {
+    /// The last cell that's on the tape for sure.
+    fn last(self) -> i32 {
+        self.right.max(self.room)
+    }
+}
 
 /// A loop that hasn't ended yet, and what's known about the one around it.
 struct Open {
     index: usize,
     /// The jump over it, unless it always runs.
     skip: Option<Jump>,
-    /// Which cells are on the tape for sure where it begins.
+    /// What's still known about the cells after any number of rounds.
     window: Window,
+    /// Whether a round can end to the right of the cell where it began.
+    right: bool,
+    /// Where it begins, as in [`Writer::moved`].
+    start: i32,
+    /// The last cell that has to be on the tape when a round of it or of a loop
+    /// around it ends, if the code doesn't check that then.
+    needs: i32,
     steps: u32,
     io: bool,
 }
@@ -98,7 +137,7 @@ struct Writer<'a> {
     functions: &'a Functions,
     code: Assembler<'a>,
     first: usize,
-    places: Vec<u32>,
+    places: Vec<Entry>,
     parts: Parts,
     loops: Vec<Loop>,
     /// The loops around the current step.
@@ -107,15 +146,22 @@ struct Writer<'a> {
     /// input or output.
     steps: u32,
     io: bool,
-    /// How far the current step's cell is from the pointer.
+    /// How far the current step's cell is from the pointer, and the one before it.
     at: i32,
-    /// Which cells are on the tape for sure.
+    before: i32,
+    /// How far the code has moved the pointer, without loops that have ended.
+    moved: i32,
     window: Window,
+    /// How many of the last cells of the tape are up to the engine.
+    last: i32,
     /// Whether the ends of the tape are joined. A cell that the pointer has been
     /// at can be at the other end then.
     wrap: bool,
     /// The only cell with a value that's known, by its distance.
     known: Option<(i32, Known)>,
+    /// The last instructions, if they only store a number in the cell at this
+    /// distance.
+    stored: Option<(Range<usize>, i32)>,
     /// The jumps for cells that aren't on the tape, a move, and the step that
     /// the engine goes on with then.
     outside: Vec<(Jump, i32, usize)>,
@@ -133,7 +179,7 @@ impl Draft {
         steps: Range<usize>,
         functions: &Functions,
         scale: u32,
-        wrap: bool,
+        (last, wrap): (usize, bool),
         room: &mut [u32],
     ) -> Option<(usize, Self)> {
         let mut writer = Writer {
@@ -148,9 +194,17 @@ impl Draft {
             steps: 0,
             io: false,
             at: 0,
-            window: (0, 0),
+            before: 0,
+            moved: 0,
+            window: Window {
+                left: 0,
+                right: 0,
+                room: 0,
+            },
+            last: last as i32,
             wrap,
             known: None,
+            stored: None,
             outside: Vec::with_capacity(16),
             since: 0,
         };
@@ -203,7 +257,19 @@ impl Writer<'_> {
     }
 
     fn enter_here(&mut self, step: usize) {
-        self.places[step - self.first] = self.code.position() as u32;
+        let needs = self.open.last().map_or(i32::MIN, |open| open.needs);
+        self.places[step - self.first] = Entry {
+            at: self.code.position() as u32,
+            room: self.window.room.max(needs.saturating_sub(self.moved)),
+        };
+        self.stored = None;
+    }
+
+    fn land(&mut self, jump: Option<Jump>) {
+        if let Some(jump) = jump {
+            self.code.land(jump);
+            self.stored = None;
+        }
     }
 
     /// Ends a part of the code, because most jumps don't lead far enough to leave
@@ -231,10 +297,10 @@ impl Writer<'_> {
     /// Writes a step. Returns the last one it stands for.
     #[inline(always)]
     fn step(&mut self, index: usize, step: Step) -> Option<usize> {
-        let before = self.at;
-        self.at = before.checked_add(step.by)?;
-        if self.at < self.window.0 || self.at > self.window.1 {
-            self.widen(index, before)?;
+        self.before = self.at;
+        self.at = self.at.checked_add(step.by)?;
+        if self.at < self.window.left || self.at > self.window.last() {
+            self.widen(index)?;
         }
         self.steps += 1;
         let mut last = index;
@@ -242,38 +308,31 @@ impl Writer<'_> {
             Action::Add(amount) | Action::AddClose { amount, .. } => self.add(amount),
             Action::Move { end, to } => {
                 let bounds = (to.min(0), to.max(0));
-                self.transfer((index, before), bounds, &[(to, 1)], &[]);
+                self.transfer(index, bounds, &[(to, 1)], &[]);
                 last = end as usize;
             }
             Action::Split { end, first, second } => {
                 let (a, b) = (first.into(), second.into());
                 let bounds = (0.min(a).min(b), 0.max(a).max(b));
-                self.transfer((index, before), bounds, &[(a, 1), (b, 1)], &[]);
+                self.transfer(index, bounds, &[(a, 1), (b, 1)], &[]);
                 last = end as usize;
             }
             Action::Transfer(number) => {
                 let transfer = &self.program.transfers[number as usize];
                 let bounds = (transfer.left, transfer.right);
-                self.transfer((index, before), bounds, &transfer.adds, &transfer.sets);
+                self.transfer(index, bounds, &transfer.adds, &transfer.sets);
                 last = transfer.end;
             }
             Action::Set(number) => self.store_number(number),
             Action::Close(_) => self.close(index),
-            Action::Open { moves, .. } => self.open(index, moves),
-            Action::Scan { end, change: 0 } | Action::ReturnScan { turn: end, .. }
-                if self.is_near(end as usize, 1) =>
-            {
-                last = end as usize;
-                self.search(last, last, 0);
+            Action::Open { left, right, .. } => self.open(index, (left, right)),
+            Action::Scan { end, change } => {
+                last = self.search(index, end as usize, change, 0);
             }
-            // The step before the last one moves.
-            Action::Hunt { end, plus } if self.is_near(end as usize - 1, NEAR) => {
-                last = end as usize;
-                self.search(last, last - 1, plus);
+            Action::ReturnScan { turn: end, .. } => {
+                last = self.search(index, end as usize, 0, 0);
             }
-            Action::Scan { .. } | Action::ReturnScan { .. } | Action::Hunt { .. } => {
-                self.open(index, true);
-            }
+            Action::Hunt { end, plus } => last = self.search(index, end as usize, 0, plus),
             Action::Output => self.print(),
             Action::Input => self.read(),
             Action::Stay => {}
@@ -287,7 +346,7 @@ impl Writer<'_> {
     /// steps run one after the other, so it gets to all of their cells.
     #[cold]
     #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
-    fn widen(&mut self, first: usize, before: i32) -> Option<()> {
+    fn widen(&mut self, first: usize) -> Option<()> {
         let program = self.program;
         let (mut at, mut left, mut right) = (self.at, self.at, self.at);
         let mut last = first;
@@ -310,18 +369,29 @@ impl Writer<'_> {
             at = at.checked_add(step.by)?;
             (left, right) = (left.min(at), right.max(at));
         }
-        self.check(left, right, before, first);
-        self.window = (left.min(self.window.0), right.max(self.window.1));
+        if last == first {
+            // The pointer moves in any case, and then that's easier to check.
+            self.go();
+            (left, right) = (0, 0);
+        }
+        self.check(left, right, first);
+        self.window.left = left.min(self.window.left);
+        self.window.right = right.max(self.window.right);
         Some(())
     }
 
     /// Lets the engine take over at this step if one of these cells isn't on the
-    /// tape. The pointer has to be at another one for that.
-    fn check(&mut self, left: i32, right: i32, before: i32, step: usize) {
-        let left = (left < self.window.0).then_some(left);
-        let right = (right > self.window.1).then_some(right);
+    /// tape.
+    fn check(&mut self, left: i32, right: i32, step: usize) {
+        let left = (left < self.window.left).then_some(left);
+        // That it isn't one of the last cells of the tape says more.
+        let right = (right > self.window.last()).then(|| (right - self.last).max(0));
+        if let Some(right) = right {
+            self.window.room = right + self.last;
+        }
         if let Some(outside) = self.code.check(left, right, true) {
-            self.outside.push((outside, before, step));
+            // The pointer has to be at the cell before that.
+            self.outside.push((outside, self.before, step));
         }
     }
 
@@ -330,9 +400,17 @@ impl Writer<'_> {
         let by = std::mem::take(&mut self.at);
         if by != 0 {
             self.code.travel(by);
+            self.before -= by;
+            let moved = self.moved.checked_add(by);
+            self.code.failed |= moved.is_none();
+            self.moved = moved.unwrap_or(0);
             // If one of these is too far away to say how far, fewer cells are.
-            let (left, right) = self.window;
-            self.window = (left.saturating_sub(by), right.saturating_sub(by));
+            let Window { left, right, room } = self.window;
+            self.window = Window {
+                left: left.saturating_sub(by),
+                right: right.saturating_sub(by),
+                room: room.saturating_sub(by),
+            };
             self.known = match self.known {
                 Some((at, known)) if at == by => Some((0, known)),
                 _ => None,
@@ -354,14 +432,27 @@ impl Writer<'_> {
     #[inline(always)]
     fn load(&mut self) -> bool {
         match self.known {
-            Some((at, Known::There { trimmed })) if at == self.at => return trimmed,
+            Some((at, Known::There { trimmed, .. })) if at == self.at => return trimmed,
             Some((at, Known::Number(number))) if at == self.at => {
-                self.code.set(VALUE, self.code.trimmed(number));
+                let number = self.code.trimmed(number);
+                self.code.set(VALUE, number);
+                self.is_there(true, number != 0);
             }
-            _ => self.code.load(VALUE, self.at),
+            _ => {
+                self.code.load(VALUE, self.at);
+                self.is_there(true, false);
+            }
         }
-        self.known = Some((self.at, Known::There { trimmed: true }));
         true
+    }
+
+    fn is_there(&mut self, trimmed: bool, some: bool) {
+        self.known = Some((self.at, Known::There { trimmed, some }));
+    }
+
+    /// Whether the value of the current step's cell is there and surely not 0.
+    fn is_some(&self) -> bool {
+        matches!(self.known, Some((at, Known::There { some: true, .. })) if at == self.at)
     }
 
     #[inline(always)]
@@ -369,14 +460,24 @@ impl Writer<'_> {
         if let Some(number) = self.number() {
             return self.store_number(number.wrapping_add(amount));
         }
-        self.load();
+        // Most loops count down from their cell's value, which isn't 0 before.
+        let trimmed = self.load() && self.is_some() && amount == u32::MAX;
         self.code.add(VALUE, VALUE, amount);
         self.code.store(VALUE, self.at);
-        self.known = Some((self.at, Known::There { trimmed: false }));
+        self.is_there(trimmed, false);
     }
 
     fn store_number(&mut self, number: u32) {
+        let mut start = self.code.position();
+        if let Some((stored, at)) = self.stored.take()
+            && (stored.end, at) == (start, self.at)
+        {
+            // Nobody has seen the last number.
+            start = stored.start;
+            self.code.go_back_to(start);
+        }
         self.code.store_number(number, self.at);
+        self.stored = Some((start..self.code.position(), self.at));
         self.known = Some((self.at, Known::Number(number)));
     }
 
@@ -397,7 +498,7 @@ impl Writer<'_> {
         self.load();
         self.code.call_part(self.parts.read);
         self.code.store(VALUE, self.at);
-        self.known = Some((self.at, Known::There { trimmed: true }));
+        self.is_there(true, false);
     }
 
     /// Adds multiples of a cell to others and sets some, unless it's 0. The loop
@@ -405,28 +506,32 @@ impl Writer<'_> {
     #[inline(always)]
     fn transfer(
         &mut self,
-        (step, before): (usize, i32),
-        bounds: Window,
+        step: usize,
+        bounds: (i32, i32),
         adds: &[(i32, u32)],
         sets: &[(i32, u32)],
     ) {
         if self.number() == Some(0) {
             return;
         }
-        let trimmed = self.load();
         let at = self.at;
         // A sum that doesn't fit is too far for the assembler in any case.
         let to = |distance: i32| at.saturating_add(distance);
         let (left, right) = (to(bounds.0), to(bounds.1));
-        let outside = left < self.window.0 || right > self.window.1;
+        if self.last > 0 {
+            // It doesn't matter here whether the loop runs at all, and then this
+            // is known for the steps after it too.
+            self.check(self.window.left, right, step);
+        }
+        let trimmed = self.load();
+        let (window, runs) = (self.window, self.is_some());
+        let outside = left < window.left || right > window.last();
         let mut skip = None;
-        if outside || !sets.is_empty() {
+        if (outside || !sets.is_empty()) && !runs {
             skip = Some(self.code.test(VALUE, 0, trimmed, true));
         }
         if outside {
-            // The loop only goes there if it runs at all, so that says nothing
-            // about the steps after it.
-            self.check(left, right, before, step);
+            self.check(left, right, step);
         }
         for &(distance, times) in adds {
             self.code.load(OTHER, to(distance));
@@ -437,9 +542,13 @@ impl Writer<'_> {
             self.code.store_number(number, to(distance));
         }
         self.store_number(0);
-        if let Some(skip) = skip {
-            self.code.land(skip);
+        if runs {
+            self.window.left = left.min(self.window.left);
+            self.window.right = right.max(self.window.right);
+        } else {
+            self.window = window;
         }
+        self.land(skip);
     }
 
     /// Whether the move of a search is so short that this many of them can't go
@@ -448,12 +557,20 @@ impl Writer<'_> {
         self.program.steps[step].by.unsigned_abs() as usize <= super::MARGIN / moves
     }
 
-    /// Writes a loop up to this end as a search. It adds a number to its cell,
-    /// and takes that back from the first one that holds just that. This step is
-    /// the one that moves.
-    fn search(&mut self, end: usize, step: usize, plus: u32) {
-        self.go();
+    /// Writes a loop that only moves, and may add something to each cell on the
+    /// way. Or it adds a number to its cell, and takes that back from the first
+    /// one that holds just that. Returns the last step this is for, which isn't
+    /// the loop's end if it's too much for a search.
+    fn search(&mut self, start: usize, end: usize, change: u32, plus: u32) -> usize {
+        let step = if plus == 0 { end } else { end - 1 };
         let by = self.program.steps[step].by;
+        let (left, right) = (by < 0, by > 0);
+        let moves = if plus == 0 { 1 } else { NEAR };
+        if change != 0 || !self.is_near(step, moves) {
+            self.open(start, (left, right));
+            return start;
+        }
+        self.go();
         let done = self.jump_if_zero();
         if plus != 0 {
             self.add(plus);
@@ -468,7 +585,9 @@ impl Writer<'_> {
             }
         });
         self.code.travel(NEAR as i32 * by);
-        self.code.call_to_travel(self.functions.far, by, wanted);
+        // The search can begin at one of the last cells.
+        self.code
+            .call_to_travel(self.functions.far, by, wanted, self.last);
         let mut arrived = [None; NEAR];
         arrived[0] = Some(self.code.jump());
         for i in (0..NEAR).rev() {
@@ -481,23 +600,29 @@ impl Writer<'_> {
         for jump in arrived.into_iter().flatten() {
             self.code.land(jump);
         }
-        let (left, right) = if by < 0 {
-            (Some(0), None)
-        } else {
-            (None, Some(0))
-        };
-        if let Some(outside) = self.code.check(left, right, true) {
+        if let Some(outside) = self.code.check(left.then_some(0), right.then_some(0), true) {
             // The engine makes the move that leaves the tape.
             self.outside.push((outside, -by, step));
         }
         if plus != 0 {
             self.code.store_number(0, 0);
         }
-        if let Some(done) = done {
-            self.code.land(done);
-        }
-        self.window = (0, 0);
+        self.land(done);
+        self.window = self.after_rounds((left, right));
         self.after_loop(end);
+        end
+    }
+
+    /// What's still known about the cells after any number of rounds of a loop
+    /// that begins here. It can move the pointer to the left or right.
+    fn after_rounds(&self, (left, right): (bool, bool)) -> Window {
+        let window = self.window;
+        Window {
+            left: if left || self.wrap { 0 } else { window.left },
+            right: if right || self.wrap { 0 } else { window.right },
+            // The engine makes sure of so many when it enters the code.
+            room: window.room.min(self.last),
+        }
     }
 
     /// The current cell is 0 after every loop.
@@ -514,19 +639,39 @@ impl Writer<'_> {
             Some(_) => None,
             None => {
                 let trimmed = self.load();
-                Some(self.code.test(VALUE, 0, trimmed, true))
+                (!self.is_some()).then(|| self.code.test(VALUE, 0, trimmed, true))
             }
         }
     }
 
-    /// Writes the start of a loop.
-    fn open(&mut self, start: usize, moves: bool) {
+    /// Writes the start of a loop that can move the pointer to the left or right.
+    fn open(&mut self, start: usize, (left, right): (bool, bool)) {
         self.go();
+        if right && self.window.last() < self.last / 2 {
+            // Every round would have to check that otherwise.
+            self.window.room = self.last;
+            if let Some(outside) = self.code.check(None, Some(0), true) {
+                self.outside.push((outside, self.before, start));
+            }
+        }
         let skip = self.jump_if_zero();
+        // Every round begins here, and all of them at this cell or none if it
+        // doesn't move.
+        self.window = self.after_rounds((left, right));
+        let mut needs = self.open.last().map_or(i32::MIN, |open| open.needs);
+        if right {
+            // Then the same goes for all loops around it.
+            needs = i32::MIN;
+        } else if self.window.room > 0 {
+            needs = needs.max(self.moved.saturating_add(self.window.room));
+        }
         self.open.push(Open {
             index: self.loops.len(),
             skip,
             window: self.window,
+            right,
+            start: self.moved,
+            needs,
             steps: std::mem::take(&mut self.steps),
             io: std::mem::take(&mut self.io),
         });
@@ -537,15 +682,19 @@ impl Writer<'_> {
             steps: 0,
             next: 0,
             io: false,
-            moves,
+            moves: left || right,
         });
-        // Every round begins here, and all of them at this cell or none.
-        if moves || self.wrap {
-            self.window = (0, 0);
-        }
-        if let Some((_, Known::Number(_))) = self.known {
-            self.known = None;
-        }
+        self.known = match self.known {
+            Some((0, Known::There { trimmed, .. })) => Some((
+                0,
+                Known::There {
+                    trimmed,
+                    some: true,
+                },
+            )),
+            _ => None,
+        };
+        self.code.align();
         self.enter_here(start + 1);
     }
 
@@ -555,29 +704,31 @@ impl Writer<'_> {
         let Some(open) = self.open.pop() else {
             unreachable!("each bracket has a partner");
         };
+        if open.right && self.window.last() < open.window.room {
+            // The next round relies on it.
+            if let Some(outside) = self.code.check(None, Some(0), true) {
+                self.outside.push((outside, self.before, end));
+            }
+        }
         let next = self.loops.len();
         let this = &mut self.loops[open.index];
         (this.end, this.next) = (end, next);
         (this.steps, this.io) = (self.steps, self.io);
-        let (start, moves) = (this.start, this.moves);
+        let start = this.start;
         (self.steps, self.io) = (open.steps, open.io | self.io);
         if self.number() == Some(0) {
             self.code.count_down(open.index);
         } else {
             let trimmed = self.load();
-            let round = self.places[start + 1 - self.first] as usize;
+            let round = self.places[start + 1 - self.first].at as usize;
             self.code.count_round(VALUE, trimmed, open.index, round);
             let done = self.code.test(VALUE, 0, true, true);
             self.code.leave_with(start as u32 + 1, self.parts.over);
             self.code.land(done);
         }
-        if let Some(skip) = open.skip {
-            self.code.land(skip);
-        }
+        self.land(open.skip);
         self.window = open.window;
-        if moves || self.wrap {
-            self.window = (0, 0);
-        }
+        self.moved = open.start;
         self.after_loop(end);
     }
 }

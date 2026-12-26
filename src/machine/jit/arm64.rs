@@ -127,6 +127,20 @@ impl<'a> Assembler<'a> {
         self.start + self.count
     }
 
+    /// Lets the next instruction begin a block of 16 bytes. The processor reads
+    /// code in such blocks, so a loop is faster if each round begins with one.
+    pub fn align(&mut self) {
+        while !self.position().is_multiple_of(4) && !self.failed {
+            // nop
+            self.emit(0xd503_201f);
+        }
+    }
+
+    /// Forgets the instructions from here on. No jump may lead to one of them.
+    pub fn go_back_to(&mut self, position: usize) {
+        self.count = position - self.start;
+    }
+
     fn emit(&mut self, instruction: u32) {
         if let Some(place) = self.code.get_mut(self.count) {
             *place = instruction;
@@ -727,13 +741,14 @@ impl Assembler<'_> {
     }
 
     /// Lets a function move the pointer. It gets the place, how far to go at
-    /// once, in cells, both ends of the tape and the value to look for.
+    /// once, in cells, both ends of the tape and the value to look for. The code
+    /// itself may leave out that many of the last cells.
     #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
-    pub fn call_to_travel(&mut self, function: usize, by: i32, wanted: u32) {
+    pub fn call_to_travel(&mut self, function: usize, by: i32, wanted: u32, last: i32) {
         self.with(0xaa00_03e0, 0, 0, POINTER);
         self.number(1, by as u32);
         self.with(0xaa00_03e0, 2, 0, FIRST);
-        self.with(0xaa00_03e0, 3, 0, END);
+        self.move_by(3, END, self.bytes(last));
         self.number(4, wanted);
         self.call(function);
         self.with(0xaa00_03e0, POINTER, 0, 0);

@@ -296,8 +296,8 @@ fn with_draft<C: Cell>(
             }
             match ran {
                 Ran::Steps(at) => {
-                    // It can go on after the next jump.
-                    place = run.steps::<SOME>(Place { left: 1, ..at })?;
+                    // It can only go on after a jump.
+                    place = run.steps::<SOME>(at)?;
                     if !draft.has(place.step) {
                         *learned = shared.learned;
                         return Ok(place);
