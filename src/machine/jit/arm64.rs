@@ -446,6 +446,19 @@ impl Assembler {
         self.move_by(to.0.into(), POINTER, self.bytes(at));
     }
 
+    /// Adds to the cell at a place: a number, or a register times that.
+    pub fn change_place(&mut self, place: Register, value: Option<Register>, times: u32) {
+        let size = self.scale << 30;
+        let place = u32::from(place.0) << 5;
+        self.emit(0x3940_0000 | size | place | u32::from(Register::SPARE.0));
+        if let Some(value) = value {
+            self.add_times(Register::SPARE, Register::SPARE, value, times);
+        } else {
+            self.add(Register::SPARE, Register::SPARE, times);
+        }
+        self.emit(0x3900_0000 | size | place | u32::from(Register::SPARE.0));
+    }
+
     /// Moves the pointer to a place where it was before.
     pub fn go_to(&mut self, place: Register) {
         self.with(0xaa00_03e0, POINTER, 0, place.0.into());

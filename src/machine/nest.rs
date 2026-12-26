@@ -194,12 +194,10 @@ impl<C: Cell> Routines<C> {
     pub fn way(&self, outer: &Self) -> Way {
         match self.state.get() {
             State::New => Way::Leave,
-            State::Better => Way::Call,
-            State::Trying if self.nest.retraces() && self.work.get() >= SAVED * self.runs.get() => {
-                Way::Call
-            }
+            // Machine code can do all rounds of a lap at once too.
+            State::Better if self.nest.lap().is_none() => Way::Call,
             _ if self.seen.get() <= outer.seen.get() / RARE => Way::Aside,
-            State::Trying | State::Plain => Way::Compile,
+            _ => Way::Compile,
         }
     }
 
@@ -379,8 +377,6 @@ const RARE: u32 = 8;
 /// without and then with a JIT.
 const REMEMBER: [u32; 2] = [16, 64];
 const LOOK_UP: [u32; 2] = [2, 16];
-/// How many rounds a run has to save on average to be better than machine code.
-const SAVED: u32 = 4;
 
 /// Finds out whether a loop that stays within a few cells is worth remembering.
 unsafe fn watch<C: Cell>(
@@ -521,9 +517,8 @@ unsafe fn retrace<C: Cell>(
         let step = step.fold(0_u32, |sum, &(_, plus)| sum.wrapping_add(plus));
         let clear = |&(cell, _): &(usize, u32)| ways.iter().all(|w| cell < w.0 || cell > w.1);
         if at == pointer && (step == 1 || step == u32::MAX) && changes.iter().all(clear) {
-            let rounds = left.times(step.wrapping_neg());
             this.hits.set(this.hits.get() + 1);
-            this.work.set(this.work.get().saturating_add(rounds));
+            let rounds = left.times(step.wrapping_neg());
             for &(cell, plus) in changes {
                 let cell = cells.add(cell);
                 *cell = (*cell).plus(plus.wrapping_mul(rounds));

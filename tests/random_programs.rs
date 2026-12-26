@@ -435,6 +435,72 @@ impl Random {
         }
     }
 
+    /// Now and then adds to a cell nearby, or to one that a search may look at.
+    fn additions(&mut self, stride: isize, source: &mut Vec<u8>) {
+        while self.below(3) == 0 {
+            let near = self.pick(&[-2, -1, 1, 2]);
+            let by = self.pick(&[near, near, near, 0, stride, -stride, stride + near]);
+            self.shift(by, source);
+            self.repeat(b"+-", source);
+            self.shift(-by, source);
+        }
+    }
+
+    /// A loop that searches its way out along a few rows of cells and back, and
+    /// adds to cells on the way. Most rounds end where they began.
+    fn lap(&mut self, source: &mut Vec<u8>) {
+        let way = self.pick(&[-1, 1]);
+        let stride = way * self.pick(&[1, 2, 3, 3, 8]);
+        // From the end of each search to where the next one begins.
+        let gaps: Vec<_> = (0..1 + self.below(3))
+            .map(|_| way * self.pick(&[1, 2, 2, 4, 4, 5, -1]))
+            .collect();
+        // Clear the cells before the rows, where the ways back end.
+        for &gap in &gaps {
+            self.shift(gap - stride, source);
+            if self.below(8) > 0 {
+                source.extend(b"[-]");
+            }
+            self.shift(stride, source);
+            source.push(b'[');
+            self.shift(stride, source);
+            source.push(b']');
+        }
+        for looped in [false, true] {
+            let count = self.pick(&[&b"-"[..], b"-", b"-", b"+", b"---", b"+++++", b"--"]);
+            let first = looped && self.below(2) == 0;
+            if looped {
+                source.push(b'[');
+                if first {
+                    source.extend(count);
+                }
+                for &gap in &gaps {
+                    self.additions(stride, source);
+                    self.shift(gap, source);
+                    source.push(b'[');
+                    self.shift(stride, source);
+                    source.push(b']');
+                }
+            }
+            for &gap in gaps.iter().rev() {
+                if looped {
+                    self.additions(stride, source);
+                }
+                self.shift(-stride, source);
+                source.push(b'[');
+                self.shift(-stride, source);
+                source.push(b']');
+                self.shift(stride - gap, source);
+            }
+            if looped {
+                if !first {
+                    source.extend(count);
+                }
+                source.push(b']');
+            }
+        }
+    }
+
     fn commands(&mut self, depth: usize, source: &mut Vec<u8>) {
         for _ in 0..1 + self.below(8) {
             match self.below(12) {
@@ -569,6 +635,11 @@ fn searches_along_a_row_find_the_same_cells_with_every_shortcut() {
 }
 
 #[test]
+fn ways_out_and_back_do_the_same_all_at_once() {
+    compare_pieces(0x6c61_7073_6c61_7073, |random, source| random.lap(source));
+}
+
+#[test]
 fn values_are_handed_on_to_the_same_cells_as_by_the_commands() {
     compare_pieces(0x6861_6e64_6564_6f6e, |random, source| {
         random.changes(1, source);
@@ -606,6 +677,18 @@ fn loops_with_a_catch_run_like_their_commands() {
         b"[>>>]>>><<<<<<[<[->>>+<<<]<<]",
         b"[>]<<>[>[->+<]<<]",
         b"[<<]<<>>>>[<[-<<+>>]>>>]",
+        // Rounds that end where they began, but don't all do the same.
+        b"[+>>>[>>]<<<<[<]<+>>]",
+        b"[>>+<<>>>[>>>]<<<<[<]<-><]",
+        b"[->[<<<]>>>>[>]+<<]",
+        b"[+>>>>[<<<]<[>>]<<->>>]",
+        b"[<[<<]->>[>]>>-<<>>]",
+        b"[->>[>>>]>>>[<<]>+<>>]",
+        // An addition that may be to the loop's own cell.
+        b"[+>[>>]<<<+>>><<<<[>>]<+><]",
+        b"[+<[>>]>>[<<]<<<->>>>>[<<]>+<>]",
+        b"[+>[<]<+>[<<]>>[<]>>-<<<<<]",
+        b"[<[<]<+>>>>>[<]<+>[<<<]<+><]",
         // Digits, counted level by level.
         b"[->+<[->+<[->+<[-]>>+<<]]]",
         b"[->+<[->+<[->+<[>[>]+[<]>[-]<]]]]",

@@ -1129,6 +1129,58 @@ impl Nest {
         searches > 1 && additions > 1 && searches + additions == self.items().count()
     }
 
+    /// Whether all rounds do the same once one of them has ended where it began.
+    /// That's so if the loop only searches and adds, and never changes a cell
+    /// that one of its searches looks at.
+    pub fn lap(&self) -> Option<Lap> {
+        if !self.retraces() {
+            return None;
+        }
+        let searches = self.items().filter(|(kind, _)| kind.searches());
+        let searches: Vec<_> = searches.map(|(_, item)| (item.to, item.from)).collect();
+        // From where one search has ended to where another one has. The start of
+        // the round counts as the first of them, and comes after the last one.
+        let between = |from: usize, to: usize| {
+            let (mut distance, mut at) = (Distance::default(), from);
+            while at != to {
+                if let Some(&(to, by)) = searches.get(at) {
+                    distance.search(to, by);
+                    at += 1;
+                } else {
+                    distance.cells += self.shift;
+                    at = 0;
+                }
+            }
+            distance
+        };
+        let mut lap = Lap::default();
+        let mut ended = 0;
+        for (i, (kind, item)) in self.items().enumerate() {
+            if kind != Kind::Add {
+                ended += 1;
+                continue;
+            }
+            for (search, &(to, by)) in searches.iter().enumerate() {
+                let after = between(search + 1, ended).and(item.to);
+                let before = between(ended, search).and(to - item.to);
+                if !after.avoids(by) && !before.avoids(by) {
+                    return None;
+                }
+            }
+            let (before, after) = (
+                between(0, ended).and(item.to),
+                between(ended, 0).and(-item.to),
+            );
+            if before.is_zero() || after.is_zero() {
+                lap.own |= 1 << i;
+                lap.step = lap.step.wrapping_add(item.plus);
+            } else if !before.is_some() && !after.is_some() {
+                lap.maybe |= 1 << i;
+            }
+        }
+        (lap.step % 2 == 1).then_some(lap)
+    }
+
     /// If the loop moves along the tape and leaves something in each cell that
     /// it tested, how far each round moves.
     fn way(&self) -> Option<i32> {
@@ -1187,6 +1239,74 @@ impl Nest {
                 .items()
                 .all(|(kind, _)| matches!(kind, Kind::Add | Kind::Set | Kind::Mix | Kind::Copy))
     }
+}
+
+/// A loop whose rounds all do the same once one of them has ended where it began.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Lap {
+    /// What each round adds to the loop's own cell. That's an odd number.
+    pub step: u32,
+    /// The items that do so, as bits, and those that only do so if a search has
+    /// ended at a certain cell.
+    pub own: u32,
+    pub maybe: u32,
+}
+
+/// How far apart two places are, if there may be searches between them: some
+/// cells, and any number of times what each of the searches moves at once.
+#[derive(Clone, Copy, Debug, Default)]
+struct Distance {
+    cells: i32,
+    /// Whether any search goes to the left, and to the right.
+    left: bool,
+    right: bool,
+    /// The largest number that divides how far each of them moves. 0 if there
+    /// are none.
+    stride: u32,
+}
+
+impl Distance {
+    fn and(self, cells: i32) -> Self {
+        Self {
+            cells: self.cells + cells,
+            ..self
+        }
+    }
+
+    fn search(&mut self, to: i32, by: i32) {
+        self.cells += to;
+        self.left |= by < 0;
+        self.right |= by > 0;
+        self.stride = divisor(self.stride, by.unsigned_abs());
+    }
+
+    fn is_zero(self) -> bool {
+        self.stride == 0 && self.cells == 0
+    }
+
+    /// Whether it surely isn't 0.
+    fn is_some(self) -> bool {
+        self.cells > 0 && !self.left
+            || self.cells < 0 && !self.right
+            || !self.cells.unsigned_abs().is_multiple_of(self.stride)
+    }
+
+    /// Whether a search that goes this way from the second place to somewhere
+    /// surely doesn't meet the first one.
+    fn avoids(self, by: i32) -> bool {
+        let leads = if by < 0 {
+            self.cells < 0 && !self.right
+        } else {
+            self.cells > 0 && !self.left
+        };
+        let stride = divisor(self.stride, by.unsigned_abs());
+        leads || !self.cells.unsigned_abs().is_multiple_of(stride)
+    }
+}
+
+/// The largest number that divides both.
+fn divisor(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { divisor(b, a % b) }
 }
 
 /// Steps between two brackets, or between input and output, that can run as one.
@@ -1310,6 +1430,30 @@ mod tests {
         assert!(!nest("[->>+<]").is_hunt());
         // It also touches the cell before.
         assert!(!nest("[-<+<>]").is_hunt());
+    }
+
+    #[test]
+    fn rounds_are_only_the_same_if_no_search_looks_at_a_cell_that_changes() {
+        let lap = |source| nest(source).lap().map(|lap| (lap.step, lap.own, lap.maybe));
+        // Out along one row, and back along the same one or another.
+        assert_eq!(lap("[->>[>]>+<<[<]<]"), Some((u32::MAX, 0b0001, 0)));
+        assert_eq!(lap("[>>>>[>>>]>+<<<<[<<<]<+++]"), Some((3, 0b1000, 0)));
+        // If the search ends right away, the addition is to the loop's own cell.
+        assert_eq!(
+            lap("[>>[>>>]<<+<[<<<]>-]"),
+            Some((u32::MAX, 0b1000, 0b0010))
+        );
+        for source in [
+            // The next search goes one cell further, or less far.
+            "[->>[>]+<[<]<]",
+            "[->>[>]<-<[<]<]",
+            // It's never clear how often it goes around.
+            "[-->>[>]>+<<[<]<]",
+            // It does more than that.
+            "[->>[>]>[-]<<[<]<]",
+        ] {
+            assert_eq!(lap(source), None, "{source}");
+        }
     }
 
     #[test]

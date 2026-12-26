@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use super::MARGIN;
 use super::arch::{Assembler, Jump, Register};
-use crate::program::nest::{Item, Kind, Long, Window};
+use crate::program::nest::{self, Item, Kind, Long, Window};
 use crate::program::{Action, Program};
 
 type Items = [(Kind, Item)];
@@ -156,6 +156,8 @@ struct Info {
     start: u32,
     /// How many items it has, with those of the loops in it.
     size: usize,
+    /// Whether all rounds are the same once one ends where it began.
+    lap: Option<nest::Lap>,
 }
 
 impl Info {
@@ -223,6 +225,36 @@ struct Hunt {
     back: usize,
 }
 
+/// The rest of a loop's rounds, which all take the same way.
+struct Lap {
+    /// Taken if a round has ended where it began.
+    jump: Jump,
+    before: State,
+    step: u32,
+    changes: Vec<Change>,
+    /// Where the code goes on, and where it does if there's another round after
+    /// all.
+    back: usize,
+    next: usize,
+}
+
+/// An addition at a place that's in a register.
+#[derive(Clone, Copy)]
+struct Change {
+    place: Register,
+    plus: u32,
+    /// Whether that may be the loop's own cell.
+    maybe: bool,
+}
+
+/// What the compiler collects for a [`Lap`] while it writes a round.
+struct Trace {
+    lap: nest::Lap,
+    /// Where the round began.
+    began: Register,
+    changes: Vec<Change>,
+}
+
 /// Prints a byte when there's no room for it.
 struct Printing {
     jump: Jump,
@@ -287,7 +319,10 @@ pub struct Compiler<'a> {
     /// after its last item.
     shift: i32,
     time: u32,
+    /// The additions of a round that may be the last one that has to be run.
+    trace: Option<Trace>,
     asides: Vec<Aside>,
+    laps: Vec<Lap>,
     leaving: Vec<Leaving>,
     far: Vec<Far>,
     hunts: Vec<Hunt>,
@@ -316,7 +351,9 @@ impl<'a> Compiler<'a> {
             again: None,
             shift: 0,
             time: 0,
+            trace: None,
             asides: Vec::new(),
+            laps: Vec::new(),
             leaving: Vec::new(),
             far: Vec::new(),
             hunts: Vec::new(),
@@ -347,6 +384,9 @@ impl<'a> Compiler<'a> {
     fn finish(&mut self, first: usize) -> Vec<Exit> {
         while let Some(aside) = self.asides.pop() {
             self.run_aside(aside);
+        }
+        for lap in std::mem::take(&mut self.laps) {
+            self.run_lap(lap);
         }
         for far in std::mem::take(&mut self.far) {
             self.code.land(far.jump);
@@ -439,6 +479,7 @@ impl Compiler<'_> {
             window: nest.window,
             start: nest.start as u32,
             size: 1,
+            lap: nest.lap(),
         };
         if info.way.compiles() {
             let mut items = Vec::new();
@@ -1141,7 +1182,10 @@ impl Compiler<'_> {
             let (to, from) = (self.at + item.to, self.at + item.from);
             let rest = &items[i + 1..];
             match kind {
-                Kind::Add => self.add(to, item.plus),
+                Kind::Add => {
+                    self.trace(i, to, item.plus);
+                    self.add(to, item.plus);
+                }
                 Kind::Set => self.put(to, Known(item.plus)),
                 Kind::Mix => self.mix(to, from, item.times, item.plus),
                 Kind::Copy => {
@@ -1769,9 +1813,20 @@ impl Compiler<'_> {
         self.bounds = cells;
         let (head, facts) = (self.cells.clone(), self.facts);
         let start = self.code.position();
+        if let Some(lap) = info.lap
+            && let Some(began) = self.place()
+        {
+            self.code.mark(began, 0);
+            self.trace = Some(Trace {
+                lap,
+                began,
+                changes: Vec::new(),
+            });
+        }
         self.items(items);
         self.rebase(self.at + info.shift);
         self.at = 0;
+        let lap = self.end_trace();
         if self.is_zero(0) == Some(true) {
             // There's never another round.
             self.flush();
@@ -1796,6 +1851,7 @@ impl Compiler<'_> {
                 self.code.land_at(jump, start);
             }
             self.flush();
+            self.end_lap(lap);
             return;
         }
         let done = jump;
@@ -1808,6 +1864,93 @@ impl Compiler<'_> {
             self.code.land(done);
         }
         self.flush();
+        self.end_lap(lap);
+    }
+
+    /// Notes where an addition of the loop goes.
+    fn trace(&mut self, item: usize, at: i32, plus: u32) {
+        let Some(mut trace) = self.trace.take() else {
+            return;
+        };
+        if trace.lap.own >> item & 1 == 0 {
+            let Some(place) = self.place() else {
+                self.drop_trace(&trace);
+                return;
+            };
+            self.code.mark(place, at);
+            trace.changes.push(Change {
+                place,
+                plus,
+                maybe: trace.lap.maybe >> item & 1 == 1,
+            });
+        }
+        self.trace = Some(trace);
+    }
+
+    fn drop_trace(&mut self, trace: &Trace) {
+        for place in trace.changes.iter().map(|change| change.place) {
+            self.users[place.index()] -= 1;
+        }
+        self.users[trace.began.index()] -= 1;
+    }
+
+    /// Does all other rounds at once if the last one has ended where it began.
+    fn end_trace(&mut self) -> bool {
+        let Some(trace) = self.trace.take() else {
+            return false;
+        };
+        let jump = self.code.is_at(trace.began);
+        self.laps.push(Lap {
+            jump,
+            before: self.state(),
+            step: trace.lap.step,
+            changes: trace.changes.clone(),
+            back: 0,
+            next: self.code.position(),
+        });
+        self.drop_trace(&trace);
+        true
+    }
+
+    /// The code goes on here after a [`Lap`].
+    fn end_lap(&mut self, lap: bool) {
+        if lap && let Some(lap) = self.laps.last_mut() {
+            lap.back = self.code.position();
+        }
+    }
+
+    fn run_lap(&mut self, lap: Lap) {
+        self.code.land(lap.jump);
+        self.set_state(lap.before);
+        for change in lap.changes.iter().filter(|change| change.maybe) {
+            let jump = self.code.is_at(change.place);
+            self.code.land_at(jump, lap.next);
+        }
+        self.value(0, &[]);
+        self.own(0);
+        self.flush();
+        // The number of rounds that are left is a multiple of the cell's value.
+        let mut inverse = 1_u32;
+        for _ in 0..5 {
+            inverse = inverse.wrapping_mul(2_u32.wrapping_sub(lap.step.wrapping_mul(inverse)));
+        }
+        let times = |plus: u32| plus.wrapping_mul(inverse).wrapping_neg();
+        match self.value(0, &[]) {
+            Known(value) => {
+                for Change { place, plus, .. } in lap.changes {
+                    self.code
+                        .change_place(place, None, value.wrapping_mul(times(plus)));
+                }
+            }
+            Held(value, _) => {
+                for Change { place, plus, .. } in lap.changes {
+                    self.code.change_place(place, Some(value), times(plus));
+                }
+            }
+        }
+        self.code.store_number(0, 0);
+        let jump = self.code.jump();
+        self.code.land_at(jump, lap.back);
     }
 
     /// The register that still has the value of the loop's cell after everything
