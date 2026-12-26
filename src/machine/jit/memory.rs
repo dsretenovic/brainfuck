@@ -2,9 +2,9 @@
 //! same time.
 
 use std::ffi::{c_int, c_void};
-use std::ptr;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{Acquire, Release};
+use std::{ptr, slice};
 
 unsafe extern "C" {
     fn mmap(
@@ -76,23 +76,27 @@ impl Memory {
         }
     }
 
-    /// Adds code and returns where it is, if there's room.
-    pub fn add(&mut self, code: &[u32]) -> Option<usize> {
-        let size = size_of_val(code);
-        if size > Self::SIZE - self.used {
-            return None;
-        }
-        // SAFETY: the code fits, and none runs while it's added: whoever calls
-        // this is part of the engine.
+    /// Adds code and returns where it is. The function writes it into the room
+    /// that's left, and returns how many instructions there are, or nothing if
+    /// there's no code after all.
+    pub fn add<T>(
+        &mut self,
+        write: impl FnOnce(&mut [u32]) -> Option<(usize, T)>,
+    ) -> Option<(usize, T)> {
+        let room = (Self::SIZE - self.used) / size_of::<u32>();
+        // SAFETY: nobody else knows of this room, and no code runs while there's
+        // more written: whoever calls this is part of the engine.
         unsafe {
             let place = self.start.add(self.used);
             system::allow(self.start, WRITE);
-            ptr::copy_nonoverlapping(code.as_ptr().cast(), place, size);
+            let written = write(slice::from_raw_parts_mut(place.cast(), room));
             system::allow(self.start, RUN);
+            let (count, result) = written?;
+            let size = count * size_of::<u32>();
             system::renew(place, size);
             // Each piece begins with a new line of the processor's cache.
             self.used = (self.used + size).next_multiple_of(64).min(Self::SIZE);
-            Some(place.addr())
+            Some((place.addr(), result))
         }
     }
 }

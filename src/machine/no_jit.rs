@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::nest::{Routines, Seen, Shared};
-use super::{Cell, Chosen, Place, Ran, Stop};
+use super::{Cell, Chosen, Place, Ran, Stop, Tape};
 use crate::program::Program;
 use crate::program::nest::Nest;
 
@@ -32,7 +32,7 @@ pub fn exits(_: &Nest, _: &Program) -> u32 {
 pub struct Draft;
 
 impl Draft {
-    pub fn new<C: Cell>(_: &mut Shared<C>) -> Option<Self> {
+    pub fn new<C: Cell>(_: &mut Shared<C>, _: &Tape<C>) -> Option<Self> {
         None
     }
 
@@ -40,7 +40,7 @@ impl Draft {
         Vec::new()
     }
 
-    pub fn choose(&mut self, _: usize, _: usize, _: &Program) -> Option<Chosen> {
+    pub fn choose(&mut self, _: usize, _: usize, _: &Program, _: &Jit) -> Option<Chosen> {
         None
     }
 

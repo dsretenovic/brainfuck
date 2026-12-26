@@ -55,8 +55,9 @@ pub enum Action {
     Output,
     /// `,`
     Input,
-    /// `[`: when the cell is 0, continue after the `]` at this index.
-    Open(u32),
+    /// `[`: when the cell is 0, continue after the `]` at this index. A round of
+    /// it or of a loop in it may end at another cell than it began.
+    Open { end: u32, moves: bool },
     /// Add, then move and test the closing bracket in one step.
     AddClose { start: u32, amount: u32, shift: i16 },
     /// `[` of a loop that one routine can run.
@@ -250,8 +251,8 @@ pub struct Patience {
     /// it's compiled.
     pub worth: u32,
     /// How many steps all loops have to run together before the first one is
-    /// compiled. The compiler has to be loaded for that, which takes longer than
-    /// to compile a small loop.
+    /// compiled, unless that's most likely to make it a lot faster. The compiler
+    /// has to be loaded for it, which takes longer than to compile a small loop.
     pub first: u32,
     /// How often a loop has to have gone around to be compiled instead of one in
     /// it. Its code only runs from its next round on.
@@ -266,7 +267,7 @@ impl Default for Patience {
             extra: 4096,
             draft: 1024,
             worth: 200,
-            first: 60_000,
+            first: 250_000,
             rounds: 2,
         }
     }
@@ -306,16 +307,15 @@ pub struct Program<'a> {
 impl<'a> Program<'a> {
     /// Parses source code, or returns every bracket that has no partner.
     pub fn parse(source: &'a [u8]) -> Result<Self, Vec<Unmatched>> {
-        Parser::<false>::new(source).read()
+        Parser::<false>::new(source).read().0
     }
 
     /// Where one of the moves of a step is in the source, after this many others.
     /// Only an error message needs this, so it's worth reading the source again
     /// instead of keeping it for all steps.
     pub fn offset(&self, step: usize, moves: usize) -> usize {
-        let mut parser = Parser::<true>::new(self.source);
-        let _ = parser.read();
-        let start = parser.offsets[step];
+        let (_, offsets) = Parser::<true>::new(self.source).read();
+        let start = offsets[step];
         let commands = self.source[start..].iter().enumerate();
         let mut moved = commands.filter(|(_, byte)| matches!(byte, b'<' | b'>'));
         start + moved.nth(moves).map_or(0, |(distance, _)| distance)
@@ -347,7 +347,7 @@ impl<'a> Program<'a> {
     }
 
     /// Prepares a loop without a shortcut.
-    fn end_loop(&mut self, start: usize, end: usize) {
+    fn end_loop(&mut self, start: usize, end: usize, moves: bool) {
         let stride = self.steps[end].by;
         self.steps[start].action = match self.steps[start + 1..end] {
             [
@@ -363,7 +363,10 @@ impl<'a> Program<'a> {
                 end: index(end),
                 plus,
             },
-            _ => Action::Open(index(end)),
+            _ => Action::Open {
+                end: index(end),
+                moves,
+            },
         };
         if let Action::Add(amount) = self.steps[end - 1].action
             && let Ok(shift) = i16::try_from(stride)
@@ -430,7 +433,7 @@ impl<'a> Program<'a> {
         for (end, step) in self.steps.iter().enumerate() {
             match step.action {
                 Action::Output | Action::Input => io += 1,
-                Action::Open(_) => around.push((end, io)),
+                Action::Open { .. } => around.push((end, io)),
                 Action::Close(start) => {
                     let start = start as usize;
                     let this = around.pop_if(|&mut (first, _)| first == start);
@@ -632,7 +635,7 @@ impl<'a> Program<'a> {
                     | Action::Split { end, .. }
                     | Action::Scan { end, .. }
                     | Action::ReturnScan { turn: end, .. } => end as usize,
-                    Action::Open(close) | Action::Hunt { end: close, .. } => {
+                    Action::Open { end: close, .. } | Action::Hunt { end: close, .. } => {
                         let Some(index) = starts.get(end) else {
                             looped = looped.max(close as usize);
                             break;
@@ -773,8 +776,8 @@ mod tests {
         assert!(matches!(step("[->++<]", 0), Transfer(_)));
         let parsed = |source: &str| Program::parse(source.as_bytes()).unwrap().steps[0].action;
         assert!(matches!(parsed("[--<<++]"), Hunt { end: 3, .. }));
-        assert!(matches!(parsed("[--<<+]"), Open(3)));
-        assert!(matches!(parsed("[--<<++>]"), Open(3)));
+        assert!(matches!(parsed("[--<<+]"), Open { end: 3, .. }));
+        assert!(matches!(parsed("[--<<++>]"), Open { end: 3, .. }));
         // Four steps in a loop make a block, unless something has to happen in
         // between.
         assert!(matches!(step("[>+>-[-]>[->+<].]", 1), Block(0)));

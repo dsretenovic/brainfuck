@@ -49,14 +49,25 @@ impl Last {
     }
 }
 
+/// An opening bracket whose partner hasn't come yet.
+struct Open {
+    step: usize,
+    offset: usize,
+    /// How far all moves before it lead.
+    moved: i64,
+}
+
 /// Reads source code. With `OFFSETS` it also notes where each step starts there.
 pub(super) struct Parser<'a, const OFFSETS: bool> {
     program: Program<'a>,
-    /// Each open bracket, by step and offset.
-    open: Vec<(usize, usize)>,
+    open: Vec<Open>,
+    /// How far all moves lead so far.
+    moved: i64,
+    /// The end of the last loop that can end at another cell than it began.
+    moving: usize,
     unmatched: Vec<Unmatched>,
     transfer: Transfer,
-    pub offsets: Vec<usize>,
+    offsets: Vec<usize>,
     /// Where the last step starts.
     offset: usize,
 }
@@ -70,16 +81,25 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
                 steps: Vec::with_capacity(source.len().min(1 << 22)),
                 ..Program::default()
             },
-            open: Vec::new(),
+            // Most programs never need more, and to grow takes code from
+            // somewhere else.
+            open: Vec::with_capacity(64),
+            moved: 0,
+            moving: 0,
             unmatched: Vec::new(),
-            transfer: Transfer::default(),
+            transfer: Transfer {
+                adds: Vec::with_capacity(16),
+                sets: Vec::with_capacity(16),
+                ..Transfer::default()
+            },
             offsets: Vec::new(),
             offset: 0,
         }
     }
 
-    /// Returns the program, or every bracket that has no partner.
-    pub fn read(&mut self) -> Result<Program<'a>, Vec<Unmatched>> {
+    /// Returns the program, or every bracket that has no partner, and where the
+    /// steps start.
+    pub fn read(mut self) -> (Result<Program<'a>, Vec<Unmatched>>, Vec<usize>) {
         let (chunks, rest) = self.program.source.as_chunks();
         let mut last = Last::NOTHING;
         for (i, chunk) in chunks.iter().enumerate() {
@@ -90,16 +110,24 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
         if last.kind > Kind::Nothing {
             self.push(last.step(), self.offset);
         }
-        let open = self.open.drain(..).map(|(_, offset)| Unmatched {
-            bracket: '[',
-            offset,
-        });
-        self.unmatched.extend(open);
-        if self.unmatched.is_empty() {
-            Ok(std::mem::take(&mut self.program))
+        let Self {
+            program,
+            open,
+            mut unmatched,
+            offsets,
+            ..
+        } = self;
+        for Open { offset, .. } in open {
+            unmatched.push(Unmatched {
+                bracket: '[',
+                offset,
+            });
+        }
+        if unmatched.is_empty() {
+            (Ok(program), offsets)
         } else {
-            self.unmatched.sort_by_key(|bracket| bracket.offset);
-            Err(std::mem::take(&mut self.unmatched))
+            unmatched.sort_by_key(|bracket| bracket.offset);
+            (Err(unmatched), offsets)
         }
     }
 
@@ -144,6 +172,7 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
                 i32::from(b',') - i32::from(byte)
             };
             let amount = one * count;
+            self.moved += i64::from(if moves { amount } else { 0 });
             // Moves are joined only in the same direction, because the first of two
             // others can leave the tape. The sum has to fit, too.
             let sum = last.by.wrapping_add(amount);
@@ -189,18 +218,25 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
         };
         let action = match byte {
             b'[' => {
-                self.open.push((self.program.steps.len(), offset));
-                Action::Open(0)
+                self.open.push(Open {
+                    step: self.program.steps.len(),
+                    offset,
+                    moved: self.moved,
+                });
+                Action::Open {
+                    end: 0,
+                    moves: false,
+                }
             }
             b']' => {
-                let Some((start, _)) = self.open.pop() else {
+                let Some(open) = self.open.pop() else {
                     self.unmatched.push(Unmatched {
                         bracket: ']',
                         offset,
                     });
                     return Last::NOTHING;
                 };
-                return self.close(start, by, offset_of_step);
+                return self.close(open, by, offset_of_step);
             }
             b'.' => Action::Output,
             _ => Action::Input,
@@ -209,9 +245,10 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
         Last::NOTHING
     }
 
-    /// Ends the loop that began at a step, and finds a shortcut for it.
+    /// Ends a loop, and finds a shortcut for it.
     #[inline(never)]
-    fn close(&mut self, start: usize, stride: i32, offset: usize) -> Last {
+    fn close(&mut self, open: Open, stride: i32, offset: usize) -> Last {
+        let start = open.step;
         let steps = &mut self.program.steps;
         let end = steps.len();
         let change = match steps[start + 1..] {
@@ -240,6 +277,10 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
         let action = Action::Close(index(start));
         self.push(Step { by: stride, action }, offset);
         let program = &mut self.program;
+        let moves = self.moved != open.moved || self.moving > start;
+        if moves {
+            self.moving = end;
+        }
         if let Some(change) = change
             && stride != 0
         {
@@ -255,7 +296,7 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
                 Action::Transfer(index(program.transfers.len() - 1))
             });
         } else {
-            program.end_loop(start, end);
+            program.end_loop(start, end, moves);
         }
         Last::NOTHING
     }

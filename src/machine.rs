@@ -204,8 +204,7 @@ fn execute<C: Cell>(
                 return Ok(());
             }
         }
-        shared.io.be_prompt()?;
-        if let Some(draft) = jit::Draft::new(&mut shared) {
+        if let Some(draft) = jit::Draft::new(&mut shared, &tape) {
             let learned = shared.learned;
             return with_jit(program, &mut tape, &mut io, learned, draft, place);
         }
@@ -256,6 +255,11 @@ fn without_jit<C: Cell>(
     }
 }
 
+/// How often a draft comes back before what the program has printed goes out. It
+/// comes back every few microseconds, or a bit later for very large programs, and
+/// most of them end sooner than that.
+const EARLY: u32 = 16;
+
 /// Runs a program with its draft, and compiles loops once they are worth it.
 fn with_jit<C: Cell>(
     program: &mut Program,
@@ -266,6 +270,7 @@ fn with_jit<C: Cell>(
     mut place: Place,
 ) -> Result<(), Stop> {
     let mut nests: Vec<nest::Routines<C>> = Vec::new();
+    let mut early = 0..EARLY;
     loop {
         let mut shared = nest::Shared::new(program, io, learned);
         // The loops are up to the draft.
@@ -276,7 +281,11 @@ fn with_jit<C: Cell>(
             shared: &mut shared,
         };
         let chosen = loop {
-            match draft.run(&nests, run.tape.cells, place, run.shared)? {
+            let ran = draft.run(&nests, run.tape.cells, place, run.shared)?;
+            if early.next().is_none() {
+                run.shared.io.be_prompt()?;
+            }
+            match ran {
                 Ran::Done => return Ok(()),
                 Ran::Steps(at) => {
                     // It can go on after the next jump.
@@ -287,12 +296,15 @@ fn with_jit<C: Cell>(
                 }
                 Ran::Over(at) => {
                     place = at;
-                    if let Some(chosen) = draft.choose(at.step - 1, at.pointer, program) {
+                    let jit = &run.shared.learned.jit;
+                    if let Some(chosen) = draft.choose(at.step - 1, at.pointer, program, jit) {
                         break chosen;
                     }
                 }
             }
         };
+        // A routine can take any amount of time.
+        shared.io.be_prompt()?;
         learned = shared.learned;
         program.work_out_loop(chosen.start, chosen.end, chosen.repeats);
         if chosen.repeats {
@@ -521,7 +533,7 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
                 Action::Add(amount) => *cell = cell.plus(amount),
                 Action::Output => shared.io.print(cell.low_byte())?,
                 Action::Input => shared.io.read(cell)?,
-                Action::Open(end) => {
+                Action::Open { end, .. } => {
                     if *cell == zero {
                         jump!(end as usize + 1);
                     }
@@ -1107,7 +1119,9 @@ impl<'a> Input<'a> {
         }
         // Reading can wait for an answer to what the program just printed.
         output.flush().map_err(Stop::Output)?;
-        self.buffer.resize(Self::SIZE, 0);
+        if self.buffer.is_empty() {
+            self.buffer = vec![0; Self::SIZE];
+        }
         let count = loop {
             match self.reader.read(&mut self.buffer) {
                 Ok(count) => break count,

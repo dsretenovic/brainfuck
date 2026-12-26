@@ -15,6 +15,8 @@ impl Register {
     pub const KEPT: usize = 14;
     /// One more, for exchanging two of the others.
     pub const SPARE: Self = Self(17);
+    /// Takes a value to a function.
+    pub const PASSED: Self = Self(1);
 
     pub const fn new(index: usize) -> Self {
         // x0 and x1 are for calls, x16 and x17 for short-lived values. x18
@@ -44,9 +46,10 @@ const END: u32 = 21;
 const SHARED: u32 = 22;
 /// The room for output.
 const ROOM: u32 = 23;
-/// Where the counters are, and where to go on after a function.
+/// Where the counters are, where to go on after a function, and a value for that.
 const COUNTERS: u32 = 24;
 const RETURN: u32 = 25;
+const KEPT: u32 = 26;
 /// Takes a value to a function, or back.
 const VALUE: u32 = 1;
 /// For values that are only needed for an instruction or two.
@@ -59,7 +62,7 @@ const EQUAL: u32 = 0;
 const DIFFERENT: u32 = 1;
 const AT_LEAST: u32 = 2;
 const LESS: u32 = 3;
-const NOT_POSITIVE: u32 = 13;
+const POSITIVE: u32 = 12;
 
 /// How much of the stack the code needs, for the registers that belong to its
 /// caller.
@@ -72,13 +75,16 @@ pub const REACH: usize = 1 << 18;
 #[derive(Clone, Copy, Debug)]
 pub struct Jump(usize);
 
-pub struct Assembler {
-    code: Vec<u32>,
+pub struct Assembler<'a> {
+    /// Room for the code.
+    code: &'a mut [u32],
+    /// How many instructions there are.
+    count: usize,
     /// The position of the first instruction, if there's other code before it.
     start: usize,
     /// The size of a cell in bytes, as a power of 2.
     scale: u32,
-    /// Whether a jump was too far for its instruction.
+    /// Whether there was no room left, or a jump was too far for its instruction.
     pub failed: bool,
 }
 
@@ -94,40 +100,40 @@ pub struct Round {
 /// bits above.
 const PART: u32 = 0xfff;
 
-impl Assembler {
-    pub fn new(scale: u32) -> Self {
-        Self::with_room(scale, 1024)
+impl<'a> Assembler<'a> {
+    pub fn new(scale: u32, room: &'a mut [u32]) -> Self {
+        Self::after(scale, 0, room)
     }
 
-    pub fn with_room(scale: u32, instructions: usize) -> Self {
+    /// For code that comes this many instructions after some other code. All
+    /// positions count from the start of that.
+    pub fn after(scale: u32, start: usize, room: &'a mut [u32]) -> Self {
         Self {
-            code: Vec::with_capacity(instructions),
-            start: 0,
+            code: room,
+            count: 0,
+            start,
             scale,
             failed: false,
         }
     }
 
-    /// For code that comes this many instructions after some other code. All
-    /// positions count from the start of that.
-    pub fn after(scale: u32, start: usize) -> Self {
-        Self {
-            start,
-            ..Self::with_room(scale, 0)
-        }
-    }
-
-    pub fn code(&self) -> &[u32] {
-        &self.code
+    /// How many instructions there are, unless something went wrong.
+    pub fn count(&self) -> Option<usize> {
+        (!self.failed).then_some(self.count)
     }
 
     /// Where the next instruction goes.
     pub fn position(&self) -> usize {
-        self.start + self.code.len()
+        self.start + self.count
     }
 
     fn emit(&mut self, instruction: u32) {
-        self.code.push(instruction);
+        if let Some(place) = self.code.get_mut(self.count) {
+            *place = instruction;
+            self.count += 1;
+        } else {
+            self.failed = true;
+        }
     }
 
     /// An instruction with up to three registers.
@@ -331,7 +337,7 @@ impl Assembler {
     }
 }
 
-impl Assembler {
+impl Assembler<'_> {
     fn conditional(&mut self, condition: u32) -> Jump {
         self.emit(0x5400_0000 | condition);
         Jump(self.position() - 1)
@@ -409,7 +415,7 @@ impl Assembler {
 }
 
 /// What a search along the tape needs.
-impl Assembler {
+impl Assembler<'_> {
     /// Moves the pointer.
     pub fn travel(&mut self, by: i32) {
         self.move_by(POINTER, POINTER, self.bytes(by));
@@ -548,7 +554,7 @@ impl Assembler {
 }
 
 /// Going from the engine to compiled code, and back.
-impl Assembler {
+impl Assembler<'_> {
     /// The first instructions. The function gets the addresses of the current
     /// cell, the first one, the one after the last, what's shared and the room
     /// for output.
@@ -584,10 +590,12 @@ impl Assembler {
     }
 
     /// Like [`Assembler::enter`], and the function also gets the address of some
-    /// counters and the one to go on from.
+    /// counters and the one to go on from. The value of the current cell is where
+    /// it would be passed to a function then.
     pub fn enter_somewhere(&mut self) {
         self.enter();
         self.with(0xaa00_03e0, COUNTERS, 0, 5);
+        self.load(Register::PASSED, 0);
         // br x6
         self.emit(0xd61f_00c0);
     }
@@ -598,6 +606,12 @@ impl Assembler {
         self.number(1, number);
         let jump = self.jump();
         self.land_at(jump, place);
+    }
+
+    /// Sets the highest bit of the number that has been passed.
+    pub fn pass_top_bit(&mut self) {
+        // orr w1, w1, #0x80000000
+        self.emit(0x3201_0000 | VALUE << 5 | VALUE);
     }
 
     /// Takes 1 from a counter.
@@ -617,33 +631,40 @@ impl Assembler {
         self.emit(store | COUNTERS << 5 | A);
     }
 
-    /// The jump is taken if that counter is at 0 or below.
-    pub fn is_over(&mut self) -> Jump {
-        self.conditional(NOT_POSITIVE)
+    /// Takes 1 from a counter, and goes on with the next round of a loop unless
+    /// that was the last 1 or the value of its cell is 0. The value is trimmed
+    /// after that.
+    pub fn count_round(&mut self, value: Register, trimmed: bool, counter: usize, round: usize) {
+        if !trimmed {
+            self.trim(value, value);
+        }
+        self.count_down(counter);
+        // Compare the value with 0 if there's something left. Otherwise act as if
+        // it was 0.
+        let value = u32::from(value.0);
+        self.emit(0x7a40_0800 | POSITIVE << 12 | value << 5 | 0x4);
+        if self.position() - round < REACH / 2 {
+            let again = self.conditional(DIFFERENT);
+            self.land_at(again, round);
+        } else {
+            let done = self.conditional(EQUAL);
+            let again = self.jump();
+            self.land_at(again, round);
+            self.land(done);
+        }
     }
 
-    /// Calls a part of the code that ends with [`Assembler::call_and_return`].
+    /// Calls a part of the code that returns.
     pub fn call_part(&mut self, place: usize) {
         self.emit(0x9400_0000);
         self.land_at(Jump(self.position() - 1), place);
     }
 
-    /// Calls a function with what's shared and the value that has been passed,
-    /// and returns. The jump is taken if the function returns 0.
-    pub fn call_and_return(&mut self, function: usize) -> Jump {
-        self.with(0xaa00_03e0, RETURN, 0, 30);
-        self.with(0xaa00_03e0, 0, 0, SHARED);
-        self.call(function);
-        let stop = self.jump_if_nothing();
-        // ret
-        self.emit(0xd65f_0000 | RETURN << 5);
-        stop
-    }
-
     /// Lets a function run what's left of a loop, whose number has been passed,
     /// and returns. If the function returns 1, the instruction after the next one
-    /// comes first, because the loop has to go on by itself. The jump is taken if
-    /// it returns 0.
+    /// comes first, because the loop has to go on by itself, and the value of the
+    /// current cell is where it would be passed to a function. The jump is taken
+    /// if it returns 0.
     pub fn call_for_round(&mut self, function: usize) -> Jump {
         self.with(0xaa00_03e0, RETURN, 0, 30);
         self.call_with_number(function);
@@ -654,6 +675,7 @@ impl Assembler {
         self.with(0xaa00_03e0, POINTER, 0, 0);
         self.emit(0xd65f_0000 | RETURN << 5);
         self.land(by_itself);
+        self.load(Register::PASSED, 0);
         // add x25, x25, #4
         self.emit(0x9100_1000 | RETURN << 5 | RETURN);
         self.emit(0xd65f_0000 | RETURN << 5);
@@ -717,7 +739,7 @@ impl Assembler {
 }
 
 /// Input and output. Neither changes a register that holds a cell.
-impl Assembler {
+impl Assembler<'_> {
     /// Passes the sum of a register and a number to one of these.
     pub fn pass_sum(&mut self, from: Register, plus: u32) {
         if plus == 0 {
@@ -745,6 +767,47 @@ impl Assembler {
         full
     }
 
+    /// Prints the value that has just been passed, which stays where it is. This
+    /// part of the code does it if there's no room.
+    pub fn print_or_call(&mut self, part: usize) {
+        let full = self.print();
+        let printed = self.jump();
+        self.land(full);
+        self.call_part(part);
+        self.land(printed);
+    }
+
+    /// Calls a function with what's shared and the value that has been passed,
+    /// and returns with the same value. The jump is taken if the function returns
+    /// 0.
+    pub fn call_to_print(&mut self, function: usize) -> Jump {
+        self.with(0xaa00_03e0, RETURN, 0, 30);
+        self.with(0x2a00_03e0, KEPT, 0, VALUE);
+        self.with(0xaa00_03e0, 0, 0, SHARED);
+        self.call(function);
+        let stop = self.jump_if_nothing();
+        self.with(0x2a00_03e0, VALUE, 0, KEPT);
+        self.emit(0xd65f_0000 | RETURN << 5);
+        stop
+    }
+
+    /// Takes the next byte that's waiting to be read, or calls a function with
+    /// what's shared and the value that has been passed, and returns with the new
+    /// one. The jump is taken if the function returns 0.
+    pub fn call_to_read(&mut self, function: usize, input: [usize; 2]) -> Jump {
+        let empty = self.take(Register::PASSED, input);
+        // ret
+        self.emit(0xd65f_03c0);
+        self.land(empty);
+        self.with(0xaa00_03e0, RETURN, 0, 30);
+        self.with(0xaa00_03e0, 0, 0, SHARED);
+        self.call(function);
+        let stop = self.jump_if_nothing();
+        self.receive(Register::PASSED);
+        self.emit(0xd65f_0000 | RETURN << 5);
+        stop
+    }
+
     /// Takes the next byte that's waiting to be read. If there's none, the jump is
     /// taken instead. The first number is where what's shared has an address, and
     /// the second one where the next byte's address is from there. The end comes
@@ -752,10 +815,11 @@ impl Assembler {
     pub fn take(&mut self, to: Register, [io, next]: [usize; 2]) -> Jump {
         let (io, next) = (io as u32 / 8, next as u32 / 8);
         self.failed |= io > PART || next >= 64;
-        // ldr x0, [SHARED, io] and ldp A, VALUE, [x0, next]
+        // ldr x0, [SHARED, io] and ldp A, end, [x0, next]
+        let end = u32::from(Register::SPARE.0);
         self.emit(0xf940_0000 | io << 10 | SHARED << 5);
-        self.emit(0xa940_0000 | next << 15 | VALUE << 10 | A);
-        self.with(0xeb00_0000, ZERO, A, VALUE);
+        self.emit(0xa940_0000 | next << 15 | end << 10 | A);
+        self.with(0xeb00_0000, ZERO, A, end);
         let empty = self.conditional(EQUAL);
         // ldrb to, [A], #1 and str A, [x0, next]
         self.emit(0x3840_1400 | A << 5 | u32::from(to.0));

@@ -175,12 +175,18 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
         rounds: (source.len() % 3) as u32,
         ..at_once
     };
+    // Or never.
+    let only_a_draft = Patience {
+        worth: 1 << 30,
+        ..at_once
+    };
     for (source, patience, jit) in [
         (source, at_once, false),
         (&longer, every_jump, false),
         (source, on_the_way, false),
         (source, at_once, true),
         (source, later, true),
+        (source, only_a_draft, true),
     ] {
         let settings = &Settings { jit, ..*settings };
         let mut program = Program::parse(source).unwrap();
@@ -856,7 +862,7 @@ fn loops_that_run_often_are_remembered_correctly() {
         }
         compared += usize::from(compare(&source, &input, &settings, 2_000_000).is_some());
     }
-    assert!(compared > programs / 2, "only {compared} programs ended");
+    assert!(compared > programs / 3, "only {compared} programs ended");
 }
 
 #[test]

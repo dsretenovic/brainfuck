@@ -310,7 +310,7 @@ pub struct Compiler<'a> {
     program: &'a Program<'a>,
     way: Choice<'a>,
     functions: Functions,
-    code: Assembler,
+    code: Assembler<'a>,
     /// All bits of a cell.
     mask: u32,
     infos: Vec<Option<Rc<Info>>>,
@@ -349,12 +349,18 @@ pub struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(program: &'a Program, way: Choice<'a>, functions: Functions, scale: u32) -> Self {
+    pub fn new(
+        program: &'a Program,
+        way: Choice<'a>,
+        functions: Functions,
+        scale: u32,
+        room: &'a mut [u32],
+    ) -> Self {
         Self {
             program,
             way,
             functions,
-            code: Assembler::new(scale),
+            code: Assembler::new(scale, room),
             mask: u32::MAX >> (32 - (8 << scale)),
             infos: (0..program.nests.len()).map(|_| None).collect(),
             cells: Vec::new(),
@@ -380,8 +386,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles a loop that starts at a cell that isn't 0. The numbers of its
-    /// exits begin with the one given.
-    pub fn compile(mut self, nest: usize, exits: usize) -> Option<(Assembler, Vec<Exit>)> {
+    /// exits begin with the one given. Returns how many instructions it takes.
+    pub fn compile(mut self, nest: usize, exits: usize) -> Option<(usize, Vec<Exit>)> {
         let info = self.look_into(nest, None);
         self.code.enter();
         if let Some(uses) = info.stays() {
@@ -393,7 +399,7 @@ impl<'a> Compiler<'a> {
         }
         self.code.finish();
         let exits = self.finish(exits);
-        (!self.code.failed).then_some((self.code, exits))
+        Some((self.code.count()?, exits))
     }
 
     /// Writes the code that rarely runs: some loops, long searches and exits.

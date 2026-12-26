@@ -20,7 +20,7 @@ use draft::Loop;
 use memory::Memory;
 
 use super::nest::{LEFT, Routines, Seen, Shared};
-use super::{Cell, Chosen, Io, Place, Ran, Room, Stop, WARMUP};
+use super::{Cell, Chosen, Io, Place, Ran, Room, Stop, Tape, WARMUP};
 use crate::program::Program;
 use crate::program::nest::Nest;
 pub use compiler::Way;
@@ -39,6 +39,8 @@ pub struct Jit {
     memory: Option<Memory>,
     /// Where the steps go on, by number, and which loop's code that belongs to.
     exits: Vec<(Exit, usize)>,
+    /// Whether a loop has been compiled.
+    begun: bool,
 }
 
 /// What compiled code gets: the addresses of the current cell, the first one and
@@ -67,12 +69,12 @@ struct End<C> {
 }
 
 impl Jit {
-    /// Adds code and returns its address, if there's room.
-    fn add(&mut self, code: &[u32]) -> Option<usize> {
+    /// The memory for code, which isn't there before it's needed.
+    fn memory(&mut self) -> Option<&mut Memory> {
         if self.memory.is_none() {
             self.memory = Some(Memory::new()?);
         }
-        self.memory.as_mut()?.add(code)
+        self.memory.as_mut()
     }
 }
 
@@ -99,10 +101,14 @@ pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize
         Some(outer) => all[nest].way(&all[outer]),
         None => Way::Compile,
     };
-    let compiler = Compiler::new(shared.program, &way, functions::<C>(), scale::<C>());
+    let program = shared.program;
     let jit = &mut shared.learned.jit;
-    let (code, exits) = compiler.compile(nest, jit.exits.len())?;
-    let address = jit.add(code.code())?;
+    jit.begun = true;
+    let known = jit.exits.len();
+    let (address, exits) = jit.memory()?.add(|room| {
+        let functions = functions::<C>();
+        Compiler::new(program, &way, functions, scale::<C>(), room).compile(nest, known)
+    })?;
     jit.exits.extend(exits.into_iter().map(|exit| (exit, nest)));
     Some(address)
 }
@@ -119,8 +125,6 @@ pub struct Draft {
     counts: Vec<Count>,
     /// How many more rounds each loop goes before somebody looks at it again.
     counters: Vec<i32>,
-    /// Whether a loop has been chosen.
-    begun: bool,
 }
 
 /// How often a loop has gone around.
@@ -138,9 +142,12 @@ struct Count {
 }
 
 impl Draft {
-    pub fn new<C: Cell>(shared: &mut Shared<C>) -> Option<Self> {
-        let draft = draft::Draft::new(shared.program, &functions::<C>(), scale::<C>())?;
-        let code = shared.learned.jit.add(draft.code.code())?;
+    pub fn new<C: Cell>(shared: &mut Shared<C>, tape: &Tape<C>) -> Option<Self> {
+        let (program, tape) = (shared.program, (tape.cells.len(), tape.wrap));
+        let (code, draft) =
+            shared.learned.jit.memory()?.add(|room| {
+                draft::Draft::new(program, &functions::<C>(), scale::<C>(), tape, room)
+            })?;
         let mut new = Self {
             code,
             places: draft.places,
@@ -148,7 +155,6 @@ impl Draft {
             counts: Vec::with_capacity(draft.loops.len()),
             counters: Vec::with_capacity(draft.loops.len()),
             loops: draft.loops,
-            begun: false,
         };
         // How many steps a round takes if each loop goes around a few times.
         let mut steps: Vec<u64> = new.loops.iter().map(|l| l.steps.into()).collect();
@@ -175,7 +181,12 @@ impl Draft {
     /// How many steps a loop has to run before it's worth more than a draft.
     fn worth(&self, index: usize, program: &Program) -> u64 {
         let Loop { start, end, .. } = self.loops[index];
-        worth(start, end, program)
+        let worth = worth(start, end, program);
+        if self.is_plain(index) {
+            worth
+        } else {
+            worth + worth / 2
+        }
     }
 
     /// How often the loop around this one has gone around.
@@ -191,12 +202,14 @@ impl Draft {
         before + set.wrapping_sub(self.counters[index]) as u32 as u64
     }
 
-    /// How many steps ran in these loops, without the ones with a routine.
+    /// How many steps ran in these loops. Those with a routine only count as much
+    /// as it takes to call that.
     fn steps(&self, mut loops: Range<usize>) -> u64 {
         let mut steps = 0;
         while let Some(index) = loops.next() {
-            if self.counts[index].linked.is_some() {
+            if let Some(linked) = self.counts[index].linked {
                 loops.start = self.loops[index].next;
+                steps += (self.runs(index) - linked) * CALL;
             } else {
                 steps += self.rounds(index) * u64::from(self.loops[index].steps);
             }
@@ -206,7 +219,13 @@ impl Draft {
 
     /// The loop that's worth more than a draft now that the counter of the one
     /// that starts here is over: that one, or one around it.
-    pub fn choose(&mut self, start: usize, pointer: usize, program: &Program) -> Option<Chosen> {
+    pub fn choose(
+        &mut self,
+        start: usize,
+        pointer: usize,
+        program: &Program,
+        jit: &Jit,
+    ) -> Option<Chosen> {
         let first = self.loops.binary_search_by_key(&start, |l| l.start).ok()?;
         if self.counts[first].linked.is_some() {
             // It has been, but nothing else can run it.
@@ -223,7 +242,7 @@ impl Draft {
         if steps < worth {
             return None;
         }
-        if !self.begun {
+        if !jit.begun && !self.is_plain(first) {
             let (all, wanted) = (self.steps(0..self.loops.len()), program.patience.first);
             if all < wanted.into() {
                 self.set_counter(first, more(all, wanted.into()).saturating_add(1));
@@ -257,7 +276,6 @@ impl Draft {
             }
             (chosen, inside) = (outer, around);
         }
-        self.begun = true;
         self.counts[chosen].linked = Some(self.runs(chosen));
         let Loop { start, end, .. } = self.loops[chosen];
         Some(Chosen {
@@ -266,6 +284,16 @@ impl Draft {
             loops: inside,
             repeats,
         })
+    }
+
+    /// Whether compiling a loop most often makes it a lot faster: one without
+    /// loops in it, or one that always ends where it began. What's left of that
+    /// can often be calculated at once.
+    fn is_plain(&self, index: usize) -> bool {
+        let Loop {
+            next, io, moves, ..
+        } = self.loops[index];
+        !io && (next == index + 1 || !moves)
     }
 
     /// Whether a loop that ran this many steps may do the same again and again.
@@ -321,9 +349,12 @@ impl Draft {
             after: self.places[nest.end + 1] as usize,
         };
         let start = (memory.next() - self.code) / size_of::<u32>();
-        let mut code = Assembler::after(scale::<C>(), start);
-        let jump = code.call_at_round(nest.id as u32, self.round, round);
-        if !code.failed && memory.add(code.code()).is_some() {
+        let added = memory.add(|room| {
+            let mut code = Assembler::after(scale::<C>(), start, room);
+            let jump = code.call_at_round(nest.id as u32, self.round, round);
+            Some((code.count()?, jump))
+        });
+        if let Some((_, jump)) = added {
             memory.replace(address, jump);
         }
     }
@@ -402,6 +433,8 @@ pub fn exits(nest: &Nest, program: &Program) -> u32 {
 
 /// How many steps take as long as to leave the code.
 const EXIT: u64 = 1024;
+/// How many steps of a draft take as long as to call the routine of a loop.
+const CALL: u64 = 50;
 /// How many steps even the smallest loop counts as if it's compiled.
 const SMALLEST: usize = 32;
 /// How many steps the rounds of a loop can have on average to look whether they
