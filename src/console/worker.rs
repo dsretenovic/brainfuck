@@ -7,8 +7,58 @@ use std::io::{self, BufWriter, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-/// Writes the first lines one by one and later ones in blocks.
+use crate::machine::Output;
+
+/// Collects lines, like a `LineWriter`. Programs print a byte at a time, and
+/// for that this is a few times as fast.
 pub(super) struct Blocks<W: Write> {
+    line: Vec<u8>,
+    output: Writer<W>,
+}
+
+impl<W: Write + Send + 'static> Blocks<W> {
+    /// Longer lines go out in pieces.
+    const LONGEST: usize = 1024;
+
+    pub fn new(output: W) -> Self {
+        Self {
+            line: Vec::with_capacity(Self::LONGEST),
+            output: Writer::new(output),
+        }
+    }
+
+    fn pass_on(&mut self) -> io::Result<()> {
+        let written = self.output.write_all(&self.line);
+        self.line.clear();
+        written
+    }
+}
+
+impl<W: Write + Send + 'static> Output for Blocks<W> {}
+
+impl<W: Write + Send + 'static> Write for Blocks<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes).map(|()| bytes.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for &byte in bytes {
+            self.line.push(byte);
+            if byte == b'\n' || self.line.len() >= Self::LONGEST {
+                self.pass_on()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pass_on()?;
+        self.output.flush()
+    }
+}
+
+/// Writes the first lines one by one and later ones in blocks.
+struct Writer<W: Write> {
     /// Where the first lines go, one by one.
     direct: Option<W>,
     /// How many more of them there can be.
@@ -23,7 +73,7 @@ struct Shared<W: Write> {
     ready: Option<mpsc::SyncSender<()>>,
 }
 
-impl<W: Write> Blocks<W> {
+impl<W: Write> Writer<W> {
     /// Starting the worker takes as long as writing about this many lines, and
     /// many programs print fewer.
     const DIRECT: u32 = 32;
@@ -89,7 +139,7 @@ impl<W: Write> Shared<W> {
     }
 }
 
-impl<W: Write + Send + 'static> Write for Blocks<W> {
+impl<W: Write + Send + 'static> Write for Writer<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.left == 0
             && let Some(output) = self.direct.take()
@@ -117,7 +167,6 @@ impl<W: Write + Send + 'static> Write for Blocks<W> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Lines;
     use super::*;
 
     struct Pipe(mpsc::Sender<Vec<u8>>);
@@ -139,9 +188,9 @@ mod tests {
     fn complete_lines_reach_the_reader_even_if_the_program_pauses() {
         let (sender, reader) = mpsc::channel();
         let next = || reader.recv_timeout(Duration::from_secs(5)).unwrap();
-        let mut output = Lines::new(Blocks::new(Pipe(sender)));
+        let mut output = Blocks::new(Pipe(sender));
         // The first lines go out one by one, later ones when the worker wakes.
-        for _ in 0..Blocks::<Pipe>::DIRECT {
+        for _ in 0..Writer::<Pipe>::DIRECT {
             output.write_all(b"ready\nmo").unwrap();
             assert_eq!(next(), b"ready\n");
             output.write_all(b"re\n").unwrap();
@@ -154,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_reader_that_left_is_noticed_with_and_without_the_worker() {
-        for lines in [0, Blocks::<Pipe>::DIRECT] {
+        for lines in [0, Writer::<Pipe>::DIRECT] {
             let (sender, reader) = mpsc::channel();
             let mut output = Blocks::new(Pipe(sender));
             for _ in 0..lines {

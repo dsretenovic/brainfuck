@@ -5,6 +5,8 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 
+use crate::machine::Output;
+
 // Setting a timer takes numbers and a layout that depend on the system, so
 // systems that turbofuck isn't released for get the thread too.
 #[cfg(all(
@@ -19,6 +21,11 @@ mod blocks;
 )))]
 #[path = "console/worker.rs"]
 mod blocks;
+/// Whether every byte goes out on time, even in the middle of a line.
+const TIMED: bool = cfg!(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+));
 /// The version for other systems, so its tests run on these as well.
 #[cfg(all(test, unix))]
 mod worker;
@@ -36,13 +43,14 @@ pub fn input() -> Box<dyn Read> {
 }
 
 /// Groups what the program prints into blocks, which still go out before
-/// input, on exit and on errors. Only a terminal gets unfinished lines too.
-pub fn output() -> Box<dyn Write> {
+/// input, on exit and on errors.
+pub fn output() -> Box<dyn Output> {
     let stdout = stdout();
-    if !stdout.is_terminal() {
-        Box::new(Lines::new(Blocks::new(stdout)))
-    } else if cfg!(windows) {
+    let terminal = stdout.is_terminal();
+    if terminal && cfg!(windows) {
         Box::new(Text::new(Immediate(stdout)))
+    } else if terminal && !TIMED {
+        Box::new(Immediate(stdout))
     } else {
         Box::new(Blocks::new(stdout))
     }
@@ -111,64 +119,10 @@ impl Write for Standard {
     }
 }
 
-/// Collects lines, like a `LineWriter`. Programs print a byte at a time, and
-/// for that this is a few times as fast.
-struct Lines<W> {
-    line: Vec<u8>,
-    output: W,
-}
-
-impl<W: Write> Lines<W> {
-    /// Longer lines go out in pieces.
-    const LONGEST: usize = 1024;
-
-    fn new(output: W) -> Self {
-        let line = Vec::with_capacity(Self::LONGEST);
-        Self { line, output }
-    }
-
-    fn pass_on(&mut self) -> io::Result<()> {
-        let written = self.output.write_all(&self.line);
-        self.line.clear();
-        written
-    }
-}
-
-impl<W: Write> Write for Lines<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.write_all(bytes).map(|()| bytes.len())
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if let &[byte] = bytes {
-            self.line.push(byte);
-            if byte == b'\n' || self.line.len() >= Self::LONGEST {
-                self.pass_on()?;
-            }
-            return Ok(());
-        }
-        // Several lines go out together.
-        let end = bytes.iter().rposition(|&byte| byte == b'\n');
-        let (lines, rest) = bytes.split_at(end.map_or(0, |end| end + 1));
-        if !lines.is_empty() {
-            self.line.extend_from_slice(lines);
-            self.pass_on()?;
-        }
-        self.line.extend_from_slice(rest);
-        if self.line.len() >= Self::LONGEST {
-            self.pass_on()?;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.pass_on()?;
-        self.output.flush()
-    }
-}
-
 /// Shows every write at once. Some programs take minutes over a line.
 struct Immediate<W>(W);
+
+impl<W: Write> Output for Immediate<W> {}
 
 impl<W: Write> Write for Immediate<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -219,6 +173,8 @@ impl<W> Text<W> {
         Self { console, partial }
     }
 }
+
+impl<W: Write> Output for Text<W> {}
 
 impl<W: Write> Write for Text<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

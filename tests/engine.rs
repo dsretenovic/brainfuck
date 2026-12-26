@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 
-use turbofuck::machine::{self, CellSize, Eof, Settings, Stop};
+use turbofuck::machine::{self, CellSize, Eof, Output, Settings, Stop};
 use turbofuck::program::Program;
 
 const SIZES: [CellSize; 3] = [CellSize::Bits8, CellSize::Bits16, CellSize::Bits32];
@@ -270,6 +270,8 @@ impl Read for Recorder<'_> {
     }
 }
 
+impl Output for Recorder<'_> {}
+
 impl Write for Recorder<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.borrow_mut().push("write");
@@ -352,6 +354,8 @@ impl Write for Closed {
         Ok(())
     }
 }
+
+impl Output for Closed {}
 
 #[test]
 fn failing_input_and_output_stop_the_program() {

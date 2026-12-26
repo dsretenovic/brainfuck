@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use super::MARGIN;
 use super::arch::{Assembler, Jump, Register};
-use crate::program::nest::{Item, Kind, Nest, Window};
+use crate::program::nest::{Item, Kind, Long, Window};
+use crate::program::{Action, Program};
 
 type Items = [(Kind, Item)];
 
@@ -34,6 +35,10 @@ pub struct Functions {
     pub leave: usize,
     /// Runs another loop.
     pub run: usize,
+    /// Prints a byte when there's no room for it.
+    pub print: usize,
+    /// Reads a byte.
+    pub read: usize,
 }
 
 /// How the steps go on when compiled code leaves.
@@ -164,16 +169,38 @@ const MOST: usize = 48;
 /// How many rounds an inner loop is supposed to run each time.
 const ROUNDS: u32 = 8;
 
-/// Code that leaves: a jump to it, how the steps go on, and which cells have to
-/// be stored first.
+/// Code that leaves: a jump to it, how the steps go on, and what has to be done
+/// before.
 struct Leaving {
     jump: Jump,
     exit: Exit,
     cells: Vec<(i32, Value)>,
+    slide: Option<Slide>,
+}
+
+/// A search that moves values along, each to the next cell of its kind.
+#[derive(Clone, Copy)]
+struct Slide {
+    by: i32,
+    /// The distance to the first of these cells.
+    from: i32,
+    /// Where it began.
+    start: Register,
+    /// The value on its way to the next cell.
+    held: Register,
+    spare: Register,
+}
+
+/// Prints a byte when there's no room for it.
+struct Printing {
+    jump: Jump,
+    value: Value,
+    /// Where the code goes on.
+    back: usize,
 }
 
 pub struct Compiler<'a> {
-    nests: &'a [Nest],
+    program: &'a Program<'a>,
     way: &'a dyn Fn(usize) -> Way,
     functions: Functions,
     code: Assembler,
@@ -192,38 +219,47 @@ pub struct Compiler<'a> {
     bounds: Bounds,
     /// Where the last way along the tape began, if the next one goes back.
     began: Option<Register>,
+    /// The same for the first way of a loop's round, and from where the next
+    /// round can go on if it takes the same way.
+    again: Option<(Register, Register)>,
     time: u32,
     leaving: Vec<Leaving>,
     /// Long searches: a jump there, the stride and where the code goes on.
     far: Vec<(Jump, i32, usize)>,
     /// Jumps to the end from where another function has already left.
     left: Vec<Jump>,
+    printing: Vec<Printing>,
+    /// Calls that keep all registers.
+    calls: Vec<Jump>,
 }
 
 impl<'a> Compiler<'a> {
     pub fn new(
-        nests: &'a [Nest],
+        program: &'a Program,
         way: &'a dyn Fn(usize) -> Way,
         functions: Functions,
         scale: u32,
     ) -> Self {
         Self {
-            nests,
+            program,
             way,
             functions,
             code: Assembler::new(scale),
             mask: u32::MAX >> (32 - (8 << scale)),
-            infos: (0..nests.len()).map(|_| None).collect(),
+            infos: (0..program.nests.len()).map(|_| None).collect(),
             cells: Vec::new(),
             users: [0; Register::COUNT],
             facts: [Facts::default(); Register::COUNT],
             at: 0,
             bounds: (0, 0),
             began: None,
+            again: None,
             time: 0,
             leaving: Vec::new(),
             far: Vec::new(),
             left: Vec::new(),
+            printing: Vec::new(),
+            calls: Vec::new(),
         }
     }
 
@@ -252,10 +288,32 @@ impl<'a> Compiler<'a> {
             let jump = self.code.jump();
             self.code.land_at(jump, back);
         }
+        for Printing { jump, value, back } in std::mem::take(&mut self.printing) {
+            self.code.land(jump);
+            self.pass(value);
+            self.call(self.functions.print);
+            let jump = self.code.jump();
+            self.code.land_at(jump, back);
+        }
+        if !self.calls.is_empty() {
+            for call in std::mem::take(&mut self.calls) {
+                self.code.land(call);
+            }
+            self.code.keep_registers();
+        }
         let mut exits: Vec<Exit> = Vec::new();
         let mut together = Vec::new();
-        for Leaving { jump, exit, cells } in std::mem::take(&mut self.leaving) {
+        for leaving in std::mem::take(&mut self.leaving) {
+            let Leaving {
+                jump,
+                exit,
+                cells,
+                slide,
+            } = leaving;
             self.code.land(jump);
+            if let Some(slide) = slide {
+                self.slide_back(slide);
+            }
             for (at, value) in cells {
                 self.store(value, at);
             }
@@ -285,7 +343,7 @@ impl Compiler<'_> {
         if let Some(info) = &self.infos[index] {
             return Rc::clone(info);
         }
-        let nest = &self.nests[index];
+        let nest = &self.program.nests[index];
         let mut info = Info {
             items: Vec::new(),
             way: (self.way)(index),
@@ -297,7 +355,18 @@ impl Compiler<'_> {
             size: 1,
         };
         if info.way == Way::Compile {
-            for (kind, item) in nest.items() {
+            let mut items = Vec::new();
+            if nest.long {
+                let long = Long::of(self.program, nest).unwrap_or_else(|| {
+                    self.code.failed = true;
+                    Long::default()
+                });
+                (items, info.window, info.shift) = (long.items, long.window, long.shift);
+            } else {
+                items.extend(nest.items());
+            }
+            for (kind, item) in items {
+                let (kind, item) = self.whole(kind, item);
                 // The registers take care of what's carried from round to round.
                 if matches!(kind, Kind::Count | Kind::Carry | Kind::Pull) {
                     let mix = Item { times: 1, ..item };
@@ -331,6 +400,17 @@ impl Compiler<'_> {
         let info = Rc::new(info);
         self.infos[index] = Some(Rc::clone(&info));
         info
+    }
+
+    /// Loops that only the steps could run so far can be part of the code.
+    fn whole(&self, kind: Kind, item: Item) -> (Kind, Item) {
+        if kind == Kind::Leave
+            && let Some(step) = self.program.original(item.index as usize)
+            && let Action::Nest(index) = step.action
+        {
+            return (Kind::Loop, Item { index, ..item });
+        }
+        (kind, item)
     }
 
     /// Finds out what items do with the cells around the pointer, up to one that
@@ -372,6 +452,8 @@ impl Compiler<'_> {
                     uses.write(to).end = None;
                 }
                 Kind::Down => uses.write(at).end = None,
+                Kind::Output => drop(uses.read(to)),
+                Kind::Input => uses.write(to).end = None,
                 Kind::Loop | Kind::Leave => {
                     uses.read(to);
                     if kind == Kind::Loop {
@@ -859,14 +941,24 @@ impl Compiler<'_> {
         if let Some(jump) = self.code.check(left, right, true) {
             self.leave(jump, exit);
         }
-        self.bounds.0 = self.bounds.0.min(cells.0);
-        self.bounds.1 = self.bounds.1.max(cells.1);
+        self.reached(cells);
+    }
+
+    /// Notes that these cells are on the tape.
+    fn reached(&mut self, (left, right): Bounds) {
+        self.bounds.0 = self.bounds.0.min(left);
+        self.bounds.1 = self.bounds.1.max(right);
     }
 
     /// Lets a jump lead to code that leaves.
     fn leave(&mut self, jump: Jump, exit: Exit) {
         let cells = self.unsaved();
-        self.leaving.push(Leaving { jump, exit, cells });
+        self.leaving.push(Leaving {
+            jump,
+            exit,
+            cells,
+            slide: None,
+        });
     }
 
     /// The pointer has moved in this direction, but it isn't known how far.
@@ -878,14 +970,20 @@ impl Compiler<'_> {
         }
     }
 
+    /// A register for a place on the tape, if one is free that keeps its value
+    /// when a function is called.
+    fn place(&mut self) -> Option<Register> {
+        let free = |&i: &usize| self.users[i] == 0;
+        let i = (Register::KEPT..Register::COUNT).find(free)?;
+        self.users[i] = 1;
+        Some(Register::new(i))
+    }
+
     /// Remembers where the pointer is, because a search will come back to it.
     fn mark(&mut self) {
-        // Only these keep their values when a function is called.
-        let free = |&i: &usize| self.users[i] == 0;
-        if let Some(i) = (Register::KEPT..Register::COUNT).find(free) {
-            self.code.mark(Register::new(i));
-            self.users[i] = 1;
-            self.began = Some(Register::new(i));
+        if let Some(place) = self.place() {
+            self.code.mark(place);
+            self.began = Some(place);
         }
     }
 
@@ -927,6 +1025,8 @@ impl Compiler<'_> {
                     i += inside.len() + 1;
                 }
                 Kind::Rungs | Kind::Down => i += self.ladder(&items[i..]),
+                Kind::Output => self.print(to),
+                Kind::Input => self.read(to),
                 Kind::Loop => self.inner(item, rest),
                 Kind::Leave => self.stop(to, item.times as i32, item.index, None),
                 Kind::Seek
@@ -941,6 +1041,42 @@ impl Compiler<'_> {
             }
             i += 1;
         }
+    }
+
+    /// Passes a value to a function.
+    fn pass(&mut self, value: Value) {
+        match value {
+            Known(number) => self.code.pass_known(number),
+            Held(register, plus) => self.code.pass_sum(register, plus),
+        }
+    }
+
+    /// Calls a function with the value that has just been passed.
+    fn call(&mut self, function: usize) {
+        let (call, stopped) = self.code.call_with_value(function);
+        self.calls.push(call);
+        self.left.push(stopped);
+    }
+
+    fn print(&mut self, at: i32) {
+        let value = self.value(at, &[]);
+        self.pass(value);
+        let jump = self.code.print();
+        let back = self.code.position();
+        self.printing.push(Printing { jump, value, back });
+    }
+
+    fn read(&mut self, at: i32) {
+        let value = self.value(at, &[]);
+        self.pass(value);
+        self.call(self.functions.read);
+        let to = self.target(at, &[]);
+        self.code.receive(to);
+        self.facts[to.index()] = Facts {
+            trimmed: true,
+            nonzero: false,
+        };
+        self.put(at, Held(to, 0));
     }
 
     fn add(&mut self, at: i32, plus: u32) {
@@ -1281,6 +1417,28 @@ impl Compiler<'_> {
     /// Runs a loop that can end somewhere else. The pointer's register is at its
     /// cell, which isn't 0, and the tape is up to date. That's also so afterwards.
     fn wander(&mut self, info: &Info) {
+        let mut again = None;
+        if let Some((Kind::Resume, _)) = info.items.first()
+            && let Some(began) = self.place()
+        {
+            if let Some(ended) = self.place() {
+                // No way can begin at address 0.
+                self.code.set(began, 0);
+                again = Some((began, ended));
+            } else {
+                self.users[began.index()] = 0;
+            }
+        }
+        let outer = std::mem::replace(&mut self.again, again);
+        self.rounds(info);
+        self.again = outer;
+        if let Some((began, ended)) = again {
+            self.users[began.index()] = 0;
+            self.users[ended.index()] = 0;
+        }
+    }
+
+    fn rounds(&mut self, info: &Info) {
         let items = &info.items[..];
         let cells = self.reach(items, info.window);
         let exit = Exit::at(info.window.step);
@@ -1368,7 +1526,7 @@ impl Compiler<'_> {
         self.rebase(self.at + item.to);
         self.at = 0;
         if let Some(place) = self.began.take() {
-            self.users[place.index()] = 0;
+            self.users[place.index()] -= 1;
             if kind == Kind::Return {
                 // None of the cells up to there is 0.
                 self.forget();
@@ -1376,12 +1534,22 @@ impl Compiler<'_> {
                 self.lose(by);
             }
         }
-        if goes_back(rest) {
+        let again = self.again.filter(|_| kind == Kind::Resume);
+        if let Some((began, ended)) = again {
+            self.forget();
+            self.code.go_on(began, ended);
+            self.lose(by);
+            self.users[began.index()] += 1;
+            self.began = Some(began);
+        } else if goes_back(rest) {
             self.mark();
         }
         if self.is_zero(0) == Some(true) {
             let cells = self.reach(rest, item.window);
             return self.check(cells, Exit::at(item.window.step));
+        }
+        if kind == Kind::Slide && self.slide(item, rest) {
+            return;
         }
         let skip = self.test(0, true);
         let before = self.bounds;
@@ -1399,6 +1567,130 @@ impl Compiler<'_> {
             step: item.index,
         };
         self.join(skip, before, item, rest, Some(search));
+        if let Some((began, ended)) = again {
+            self.code
+                .go_back(ended, began, item.plus as i32 * by, by < 0);
+        }
+    }
+
+    /// Searches, and on the way does what the loop after it would do on its way
+    /// back. That leaves the pointer where the search began. Returns whether it's
+    /// possible.
+    fn slide(&mut self, item: Item, rest: &Items) -> bool {
+        let Some(&(Kind::Loop, next)) = rest.first() else {
+            return false;
+        };
+        let nest = &self.program.nests[next.index as usize];
+        let (by, from) = (item.from, nest.items[0].from);
+        // Even the last cell it writes to has to be in the margin.
+        if (by.unsigned_abs() + from.unsigned_abs()) as usize > MARGIN {
+            return false;
+        }
+        let exit = Exit {
+            back: item.times as i32,
+            ..Exit::at(item.index)
+        };
+        let (first, last) = (bounds(nest.window), bounds(item.window));
+        // The cells that it can change.
+        let moves = |at: i32| (at - from) % by == 0 && (at - from) / by >= 0;
+        let mut i = 0;
+        while i < self.cells.len() {
+            if moves(self.cells[i].at) {
+                self.drop(i);
+            } else {
+                i += 1;
+            }
+        }
+        let before = self.bounds;
+        let skip = self.test(0, true);
+        self.check(first, exit);
+        let start = self.register(&[]);
+        let held = self.register(&[start]);
+        let spare = self.register(&[start, held]);
+        self.code.mark(start);
+        self.code.set(held, 0);
+        let top = self.code.position();
+        let (mut odd, mut even) = (Vec::new(), Vec::new());
+        for _ in 0..NEAR / 2 {
+            for (now, next, found) in [(held, spare, &mut odd), (spare, held, &mut even)] {
+                self.code.load(next, from);
+                self.code.store(now, from);
+                found.push(self.code.step(by));
+            }
+        }
+        let jump = self.code.jump();
+        self.code.land_at(jump, top);
+        for jump in odd {
+            self.code.land(jump);
+        }
+        self.code.copy(held, spare);
+        for jump in even {
+            self.code.land(jump);
+        }
+        self.lose(by);
+        let (left, right) = self.unsure((first.0.min(last.0), first.1.max(last.1)));
+        if let Some(jump) = self.code.check(left, right, true) {
+            self.leaving.push(Leaving {
+                jump,
+                exit,
+                cells: Vec::new(),
+                slide: Some(Slide {
+                    by,
+                    from,
+                    start,
+                    held,
+                    spare,
+                }),
+            });
+        }
+        self.code.load(spare, from);
+        self.code.add_times(spare, spare, held, 1);
+        self.code.store(spare, from);
+        self.code.go_to(start);
+        // The steps would go on with that loop, which has come this far.
+        let cells = self.reach(rest, item.window);
+        self.bounds = before;
+        self.reached(first);
+        self.check(
+            cells,
+            Exit {
+                back: next.times as i32 - next.to,
+                ..Exit::at(nest.start as u32)
+            },
+        );
+        if let Some(skip) = skip {
+            // Or right after the search, which ended at its first cell.
+            self.bounds = before;
+            let sure = self.unsure(cells) == (None, None);
+            let done = (!sure).then(|| self.code.jump());
+            self.code.land(skip);
+            self.check(cells, Exit::at(item.window.step));
+            if let Some(done) = done {
+                self.code.land(done);
+            }
+        }
+        true
+    }
+
+    /// Puts everything back that a search has moved along, and moves the pointer
+    /// to where it began.
+    fn slide_back(&mut self, slide: Slide) {
+        let Slide {
+            by,
+            from,
+            start,
+            held,
+            spare,
+        } = slide;
+        let top = self.code.position();
+        let done = self.code.is_at(start);
+        self.code.travel(-by);
+        self.code.load(spare, from);
+        self.code.store(held, from);
+        self.code.copy(held, spare);
+        let jump = self.code.jump();
+        self.code.land_at(jump, top);
+        self.code.land(done);
     }
 
     /// Goes on with a search after its first cell.

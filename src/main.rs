@@ -102,7 +102,7 @@ fn run_file(file: &Path, settings: &Settings) -> Result<(), String> {
         &mut program,
         settings,
         &mut console::input(),
-        &mut console::output(),
+        &mut *console::output(),
     );
     match stopped {
         Ok(()) => Ok(()),

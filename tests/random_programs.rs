@@ -2,9 +2,10 @@
 //! interpreter that takes none, on thousands of random programs. They're the
 //! same ones every time.
 
+use std::io::{self, Write};
 use std::num::NonZeroUsize;
 
-use turbofuck::machine::{self, CellSize, Eof, Settings, Stop};
+use turbofuck::machine::{self, CellSize, Eof, Output, Room, Settings, Stop};
 use turbofuck::program::{Patience, Program};
 
 const PROGRAMS: usize = 20_000;
@@ -80,6 +81,66 @@ fn run_plainly(
     None
 }
 
+/// Output with room for up to three bytes, sometimes none, that the engine fills
+/// by itself.
+struct Printed {
+    room: &'static Room,
+    bytes: *mut u8,
+    all: Vec<u8>,
+}
+
+impl Printed {
+    fn new() -> Self {
+        thread_local! {
+            // One program after the other uses it.
+            static ROOM: (&'static Room, *mut u8) =
+                (Box::leak(Box::new(Room::none())), Box::leak(Box::new([0; 3])).as_mut_ptr());
+        }
+        let (room, bytes) = ROOM.with(|&place| place);
+        let mut printed = Self {
+            room,
+            bytes,
+            all: Vec::new(),
+        };
+        printed.clear();
+        printed
+    }
+
+    fn clear(&mut self) {
+        let end = self.bytes.wrapping_add(self.all.len() % 4);
+        // SAFETY: that's at most all of them, and nothing else uses them.
+        unsafe { self.room.open(self.bytes, end) };
+    }
+
+    fn take(&mut self) {
+        let count = self.room.next().addr() - self.bytes.addr();
+        // SAFETY: the engine has filled these.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes, count) };
+        self.all.extend_from_slice(bytes);
+        self.clear();
+    }
+}
+
+impl Write for Printed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.take();
+        self.all.extend_from_slice(bytes);
+        self.clear();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.take();
+        Ok(())
+    }
+}
+
+impl Output for Printed {
+    fn room(&self) -> &'static Room {
+        self.room
+    }
+}
+
 fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) -> Option<Ending> {
     let expected = run_plainly(source, input, settings, patience)?;
     // Work the loops out before the first step, or on the way with a stop at
@@ -120,7 +181,7 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
         let settings = &Settings { jit, ..*settings };
         let mut program = Program::parse(source).unwrap();
         program.patience = patience;
-        let mut output = Vec::new();
+        let mut output = Printed::new();
         let ending = match machine::run(&mut program, settings, &mut &input[..], &mut output) {
             Ok(()) => Ending::Finished,
             Err(Stop::BeforeTape(offset)) => Ending::BeforeTape(offset),
@@ -128,7 +189,7 @@ fn compare(source: &[u8], input: &[u8], settings: &Settings, patience: usize) ->
             Err(stop) => panic!("{stop:?}"),
         };
         assert_eq!(
-            (output, ending),
+            (output.all, ending),
             expected,
             "{} with {input:?}, {settings:?} and {patience:?}",
             String::from_utf8_lossy(source)

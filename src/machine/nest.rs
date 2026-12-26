@@ -9,8 +9,8 @@ mod wide;
 
 use std::cell::{Cell as Changing, OnceCell};
 
-use super::Cell;
 use super::jit::{self, Jit, Way};
+use super::{Cell, Io};
 use crate::program::nest::{Block, CARRIED, COUNTED, ITEMS, Item, Kind, Nest, Window, shape};
 use crate::program::{LOCAL_CELLS, Program};
 pub(super) use wide::far_bytes;
@@ -24,8 +24,9 @@ type Cells<C> = [C; LOCAL_CELLS];
 const MEMORY_BITS: u32 = 12;
 
 /// What all routines of a program share.
-pub(super) struct Shared<'a, C> {
+pub(super) struct Shared<'a, 'i, C> {
     pub program: &'a Program<'a>,
+    pub io: &'a mut Io<'i>,
     /// Where the steps take over.
     pub pointer: usize,
     pub step: usize,
@@ -44,10 +45,11 @@ pub(super) struct Learned<C> {
     pub jit: Jit,
 }
 
-impl<'a, C: Cell> Shared<'a, C> {
-    pub fn new(program: &'a Program, learned: Learned<C>) -> Self {
+impl<'a, 'i, C: Cell> Shared<'a, 'i, C> {
+    pub fn new(program: &'a Program, io: &'a mut Io<'i>, learned: Learned<C>) -> Self {
         Self {
             program,
+            io,
             pointer: 0,
             step: 0,
             tape: (std::ptr::null_mut(), 0),
@@ -160,15 +162,21 @@ unsafe fn choose<C: Cell>(
 impl<C: Cell> Routines<C> {
     /// A loop is compiled after this many rounds, if it can be.
     pub fn new(nest: &Nest, rounds: Option<u32>) -> Self {
+        let first = if nest.long { all_at_once } else { choose };
+        let trials = match rounds {
+            _ if nest.repeats => super::TRIAL,
+            Some(1..) if nest.long => u32::MAX,
+            _ => 0,
+        };
         Self {
-            routine: Changing::new(choose),
-            plain: Changing::new(choose),
+            routine: Changing::new(first),
+            plain: Changing::new(first),
             left: Changing::new(0),
             runs: Changing::new(0),
             work: Changing::new(0),
             hits: Changing::new(0),
             table: OnceCell::new(),
-            trials: Changing::new(if nest.repeats { super::TRIAL } else { 0 }),
+            trials: Changing::new(trials),
             rounds: rounds.map(Changing::new),
             code: Changing::new(0),
             new: Changing::new(0),
@@ -190,23 +198,60 @@ impl<C: Cell> Routines<C> {
     /// Turns the loop into machine code, or settles for the best routine there
     /// is without it.
     fn compile(&self, all: &[Self], shared: &mut Shared<C>) {
-        let plain = if let Some(code) = jit::compile(shared, all, self.nest.id) {
-            self.code.set(code);
-            native
-        } else {
-            routine(self.nest.shape).unwrap_or(any)
+        let code = jit::compile(shared, all, self.nest.id);
+        let plain = match code {
+            Some(code) => {
+                self.code.set(code);
+                native
+            }
+            None if self.nest.long => stand_aside,
+            None => routine(self.nest.shape).unwrap_or(any),
         };
+        if self.nest.long {
+            self.state.set(State::Plain);
+            // The steps go on with it if that's not possible.
+            self.trials.set(if code.is_some() { 0 } else { u32::MAX });
+        }
         self.plain.set(plain);
         if self.state.get() == State::Plain {
             self.routine.set(plain);
         }
     }
 
+    /// Whether a routine runs the loop from the start.
+    #[inline]
+    pub fn starts(&self) -> bool {
+        let steps = self.trials.get() > 0;
+        if steps && self.state.get() == State::New {
+            self.state.set(State::Plain);
+        }
+        !steps
+    }
+
+    /// Whether a routine goes on with a loop that ran by its steps so far, which
+    /// it does as soon as it's compiled.
+    pub fn goes_on(&self, all: &[Self], shared: &mut Shared<C>) -> bool {
+        if self.trials.get() > 0
+            && let Some(rounds) = &self.rounds
+            && rounds.get() > 0
+        {
+            rounds.set(rounds.get() - 1);
+            if rounds.get() == 0 {
+                self.compile(all, shared);
+            }
+        }
+        self.trials.get() == 0
+    }
+
     /// Notes that the loop's machine code has left because of one that it was
     /// compiled without.
     pub fn found_new(&self, new: &Self, all: &[Self], shared: &mut Shared<C>) {
         if new.state.get() == State::New {
-            new.choose(shared.tape.1);
+            if new.nest.long {
+                new.state.set(State::Plain);
+            } else {
+                new.choose(shared.tape.1);
+            }
         }
         self.new.set(self.new.get() + 1);
         if self.new.get() >= self.limit.get() {
@@ -619,13 +664,13 @@ const SLIDE: u8 = 3;
 const RESUME: u8 = 4;
 const UNWIND: u8 = 5;
 
-struct Runner<'a, 'b, C> {
+struct Runner<'a, 'b, 'i, C> {
     items: &'a [Item],
     all: &'a [Routines<C>],
     cells: *mut C,
     len: usize,
     pointer: usize,
-    shared: &'a mut Shared<'b, C>,
+    shared: &'a mut Shared<'b, 'i, C>,
     /// Values on their way to the next round.
     carried: [u32; CARRIED],
     /// Where the last search or loop began.
@@ -636,7 +681,7 @@ struct Runner<'a, 'b, C> {
     way: (usize, usize),
 }
 
-impl<C: Cell> Runner<'_, '_, C> {
+impl<C: Cell> Runner<'_, '_, '_, C> {
     #[inline(always)]
     fn item(&self, i: usize) -> &Item {
         &self.items[i]
@@ -936,7 +981,7 @@ impl<C: Cell> Runner<'_, '_, C> {
     }
 }
 
-impl<C: Cell> Runner<'_, '_, C> {
+impl<C: Cell> Runner<'_, '_, '_, C> {
     /// Does what each item says, one after the other, up to one without a kind.
     #[inline(always)]
     unsafe fn round(&mut self, kind: impl Fn(usize) -> Kind) -> bool {
@@ -944,7 +989,8 @@ impl<C: Cell> Runner<'_, '_, C> {
             let mut i = 0;
             loop {
                 let on = match kind(i) {
-                    Kind::None => return true,
+                    // Input and output are never among a routine's items.
+                    Kind::None | Kind::Output | Kind::Input => return true,
                     Kind::Add => {
                         self.add(i);
                         true
@@ -1035,6 +1081,23 @@ pub(super) fn block<C: Cell>(
         r.pointer.wrapping_add_signed(block.shift as isize)
     } else {
         LEFT
+    }
+}
+
+/// Compiles a loop that's too much for any other routine when it's run as a
+/// whole for the first time.
+unsafe fn all_at_once<C: Cell>(
+    nest: &Nest,
+    all: &[Routines<C>],
+    cells: *mut C,
+    len: usize,
+    pointer: usize,
+    shared: &mut Shared<C>,
+) -> usize {
+    unsafe {
+        let this = all.get_unchecked(nest.id);
+        this.compile(all, shared);
+        (this.plain.get())(nest, all, cells, len, pointer, shared)
     }
 }
 

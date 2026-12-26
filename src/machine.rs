@@ -2,6 +2,9 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroUsize;
+use std::ptr;
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::Ordering::{Relaxed, Release};
 
 use crate::program::nest::Nest;
 use crate::program::{Action, Program, Step, Transfer};
@@ -71,12 +74,77 @@ pub enum Stop {
     Output(io::Error),
 }
 
+/// Somewhere to print. Programs do that a byte at a time.
+pub trait Output: Write {
+    /// Where the next bytes can go without a call for each of them.
+    fn room(&self) -> &'static Room {
+        static NONE: Room = Room::none();
+        &NONE
+    }
+}
+
+impl Output for Vec<u8> {}
+impl Output for io::Sink {}
+
+/// Room for the next bytes of some output. Whoever provides it can take away
+/// what's left at any time, even in the middle of [`Room::put`].
+#[repr(C)]
+#[derive(Debug)]
+pub struct Room {
+    /// Where the next byte goes.
+    next: AtomicPtr<u8>,
+    end: AtomicPtr<u8>,
+}
+
+impl Room {
+    pub const fn none() -> Self {
+        Self {
+            next: AtomicPtr::new(ptr::null_mut()),
+            end: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    /// Where the next byte goes.
+    pub fn next(&self) -> *mut u8 {
+        self.next.load(Relaxed)
+    }
+
+    /// Lets the next bytes go here.
+    ///
+    /// # Safety
+    ///
+    /// Only the program may write to these bytes until the room is taken away.
+    pub unsafe fn open(&self, next: *mut u8, end: *mut u8) {
+        self.next.store(next, Relaxed);
+        self.end.store(end, Relaxed);
+    }
+
+    /// Takes away what's left. The next byte is written with a call then.
+    pub fn close(&self) {
+        self.end.store(ptr::null_mut(), Relaxed);
+    }
+
+    /// Adds a byte, or says that there's no room.
+    #[inline]
+    fn put(&self, byte: u8) -> bool {
+        let next = self.next();
+        if next >= self.end.load(Relaxed) {
+            return false;
+        }
+        // SAFETY: `open` has promised that.
+        unsafe { next.write(byte) };
+        // Whoever looks at it in between doesn't see this byte yet.
+        self.next.store(next.wrapping_add(1), Release);
+        true
+    }
+}
+
 /// Runs a program from start to end.
 pub fn run(
     program: &mut Program,
     settings: &Settings,
     input: &mut dyn Read,
-    output: &mut dyn Write,
+    output: &mut dyn Output,
 ) -> Result<(), Stop> {
     let result = match settings.cell_size {
         CellSize::Bits8 => execute::<u8>(program, settings, input, output),
@@ -94,9 +162,9 @@ fn execute<C: Cell>(
     program: &mut Program,
     settings: &Settings,
     input: &mut dyn Read,
-    output: &mut dyn Write,
+    output: &mut dyn Output,
 ) -> Result<(), Stop> {
-    let mut input = Input::new(input);
+    let mut io = Io::new(Input::new(input), output, settings.eof);
     // `vec!` asks the system for zeros, which it only provides where the program
     // goes. That's why a long tape costs nothing.
     let mut memory = vec![C::default(); settings.tape.get() + 2 * jit::MARGIN];
@@ -105,6 +173,7 @@ fn execute<C: Cell>(
         wrap: settings.wrap,
     };
     let rounds = (settings.jit && jit::SUPPORTED).then_some(program.patience.rounds);
+    program.whole = rounds.is_some();
     let mut cache = LoopCache::default();
     let mut nests = Vec::new();
     let mut learned = nest::Learned::default();
@@ -116,12 +185,9 @@ fn execute<C: Cell>(
     loop {
         let new = program.nests[nests.len()..].iter();
         nests.extend(new.map(|nest| nest::Routines::new(nest, rounds)));
-        let mut shared = nest::Shared::new(program, learned);
+        let mut shared = nest::Shared::new(program, &mut io, learned);
         let mut run = Run {
             program,
-            eof: settings.eof,
-            input: &mut input,
-            output,
             tape: &mut tape,
             nests: &nests,
             shared: &mut shared,
@@ -167,18 +233,16 @@ fn experiment<C: Cell>(
     place: Place,
     cache: &mut LoopCache<C>,
 ) -> Result<Place, Stop> {
-    let mut nothing = io::empty();
+    let (mut nothing, mut nowhere) = (io::empty(), io::sink());
+    let mut io = Io::new(Input::none(&mut nothing), &mut nowhere, Eof::Zero);
     let mut run = Run {
         program,
-        eof: Eof::Zero,
-        input: &mut Input::none(&mut nothing),
-        output: &mut io::sink(),
         tape: &mut Tape {
             cells: &mut cells.to_vec(),
             wrap: false,
         },
         nests: &[],
-        shared: &mut nest::Shared::new(program, nest::Learned::default()),
+        shared: &mut nest::Shared::new(program, &mut io, nest::Learned::default()),
         cache,
     };
     run.steps::<RECORD>(place)
@@ -218,12 +282,9 @@ const RECORD: u8 = 2;
 /// A program that's running, and everything it works with.
 struct Run<'a, 'i, 's, 't, C> {
     program: &'a Program<'a>,
-    eof: Eof,
-    input: &'a mut Input<'i>,
-    output: &'a mut dyn Write,
     tape: &'a mut Tape<'t, C>,
     nests: &'a [nest::Routines<C>],
-    shared: &'a mut nest::Shared<'s, C>,
+    shared: &'a mut nest::Shared<'s, 'i, C>,
     cache: &'a mut LoopCache<C>,
 }
 
@@ -232,15 +293,12 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
     fn steps<const MODE: u8>(&mut self, mut place: Place) -> Result<Place, Stop> {
         let Self {
             program,
-            eof,
-            input,
-            output,
             tape,
             nests,
             shared,
             cache,
         } = self;
-        let (program, eof) = (*program, *eof);
+        let program = *program;
         let Place {
             mut pointer,
             step: mut next,
@@ -280,6 +338,9 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
         // of the tape and only ends on it.
         macro_rules! take_over {
             () => {{
+                if let Some(stop) = shared.io.stop.take() {
+                    return Err(stop);
+                }
                 pointer = shared.pointer;
                 if MODE == SOME {
                     goal += shared.step as isize - (next + 1) as isize;
@@ -327,13 +388,8 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
             match action {
                 Action::Stay => {}
                 Action::Add(amount) => *cell = cell.plus(amount),
-                Action::Output => output.write_all(&[cell.low_byte()]).map_err(Stop::Output)?,
-                Action::Input => match (input.next(output)?, eof) {
-                    (Some(byte), _) => *cell = C::from(byte),
-                    (None, Eof::Zero) => *cell = zero,
-                    (None, Eof::MinusOne) => *cell = zero.plus(u32::MAX),
-                    (None, Eof::Unchanged) => {}
-                },
+                Action::Output => shared.io.print(cell.low_byte())?,
+                Action::Input => shared.io.read(cell)?,
                 Action::Open(end) => {
                     if *cell == zero {
                         jump!(end as usize + 1);
@@ -429,8 +485,17 @@ impl<C: Cell> Run<'_, '_, '_, '_, C> {
                     if *cell == zero {
                         jump!(program.after[index]);
                     }
-                    if MODE != RECORD && nests[index].trials.get() == 0 {
+                    if MODE != RECORD && nests[index].starts() {
                         run_nest!(index);
+                    }
+                }
+                Action::Again(index) => {
+                    if *cell != zero {
+                        let index = index as usize;
+                        if MODE != RECORD && nests[index].goes_on(nests, shared) {
+                            run_nest!(index);
+                        }
+                        jump!(program.nests[index].start + 1);
                     }
                 }
                 Action::Round(index) => {
@@ -808,6 +873,47 @@ impl<C: Cell> Tape<'_, C> {
     }
 }
 
+/// A program's input and output.
+struct Io<'a> {
+    input: Input<'a>,
+    output: &'a mut dyn Output,
+    room: &'static Room,
+    eof: Eof,
+    /// Why machine code had to stop the program.
+    stop: Option<Stop>,
+}
+
+impl<'a> Io<'a> {
+    fn new(input: Input<'a>, output: &'a mut dyn Output, eof: Eof) -> Self {
+        let room = output.room();
+        Self {
+            input,
+            output,
+            room,
+            eof,
+            stop: None,
+        }
+    }
+
+    #[inline]
+    fn print(&mut self, byte: u8) -> Result<(), Stop> {
+        if self.room.put(byte) {
+            return Ok(());
+        }
+        self.output.write_all(&[byte]).map_err(Stop::Output)
+    }
+
+    fn read<C: Cell>(&mut self, cell: &mut C) -> Result<(), Stop> {
+        match (self.input.next(self.output)?, self.eof) {
+            (Some(byte), _) => *cell = C::from(byte),
+            (None, Eof::Zero) => *cell = C::default(),
+            (None, Eof::MinusOne) => *cell = C::default().plus(u32::MAX),
+            (None, Eof::Unchanged) => {}
+        }
+        Ok(())
+    }
+}
+
 /// The program's input, one byte at a time.
 struct Input<'a> {
     reader: BufReader<&'a mut dyn Read>,
@@ -832,7 +938,7 @@ impl<'a> Input<'a> {
 
     /// The next byte, or nothing once the input has ended. On a terminal the
     /// end is only a key press, so it's remembered rather than asked for again.
-    fn next(&mut self, output: &mut dyn Write) -> Result<Option<u8>, Stop> {
+    fn next(&mut self, output: &mut dyn Output) -> Result<Option<u8>, Stop> {
         if self.ended {
             return Ok(None);
         }

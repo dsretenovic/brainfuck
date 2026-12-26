@@ -58,6 +58,8 @@ pub enum Action {
     Round(u32),
     /// Add, then do the same as [`Action::Round`] in one step.
     AddRound { nest: u32, amount: u32, shift: i16 },
+    /// `]` of a loop that runs by its steps until it's compiled as a whole.
+    Again(u32),
     /// The first of several steps that run as one.
     Block(u32),
     /// `]`: unless the cell is 0, continue after the `[` at this index.
@@ -278,6 +280,9 @@ pub struct Program<'a> {
     /// How many steps ran.
     ran: u64,
     worked_out: bool,
+    /// Whether the machine can also deal with loops that are too much for one
+    /// routine.
+    pub(crate) whole: bool,
 }
 
 /// Where each step starts in the source, if somebody wants to know.
@@ -593,7 +598,9 @@ impl<'a> Program<'a> {
         let regions = std::mem::take(&mut self.regions);
         let mut starts = Starts::new(0..self.steps.len());
         for (index, nest) in self.nests.iter().enumerate() {
-            starts.set(nest.start, index);
+            if !nest.long {
+                starts.set(nest.start, index);
+            }
         }
         let mut nests = std::mem::take(&mut self.nests);
         // Inner loops first, and none that are in a region.
@@ -727,13 +734,18 @@ impl<'a> Program<'a> {
             self.steps[nest.start].action = Action::Nest(id);
             match &mut self.steps[nest.end].action {
                 Action::Repeat { nest: watched, .. } if nest.repeats => *watched = id,
+                action if nest.long => *action = Action::Again(id),
                 action => *action = Action::Round(id),
             }
             if let Action::AddClose { amount, shift, .. } = self.steps[nest.end - 1].action {
-                self.steps[nest.end - 1].action = Action::AddRound {
-                    nest: id,
-                    amount,
-                    shift,
+                self.steps[nest.end - 1].action = if nest.long {
+                    Action::Add(amount)
+                } else {
+                    Action::AddRound {
+                        nest: id,
+                        amount,
+                        shift,
+                    }
                 };
             }
             self.after.push(nest.end + 1);
@@ -753,7 +765,7 @@ impl<'a> Program<'a> {
     fn end_with_outer(&mut self, nest: usize) {
         let after = self.after[nest];
         if let Some(&Step { by: 0, action }) = self.steps.get(after)
-            && let Action::Round(outer) = action
+            && let Action::Round(outer) | Action::Again(outer) = action
         {
             self.after[nest] = self.after[outer as usize];
         }

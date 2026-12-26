@@ -13,8 +13,8 @@ mod memory;
 use compiler::{Compiler, Exit, Functions};
 use memory::Memory;
 
-use super::Cell;
 use super::nest::{LEFT, Routines, Shared};
+use super::{Cell, Room};
 pub use compiler::Way;
 
 /// Whether loops can be compiled for this computer.
@@ -34,9 +34,10 @@ pub struct Jit {
 }
 
 /// What compiled code gets: the addresses of the current cell, the first one and
-/// the one after the last, and what's shared. It returns the address of the cell
-/// where it ended, or nothing if the steps have to take over.
-type Code<C> = unsafe extern "C" fn(*mut C, *mut C, *mut C, *mut Shared<C>) -> *mut C;
+/// the one after the last, what's shared, and the room for output. It returns the
+/// address of the cell where it ended, or nothing if the steps have to take over.
+type Code<C> =
+    unsafe extern "C" fn(*mut C, *mut C, *mut C, *mut Shared<C>, &'static Room) -> *mut C;
 
 /// Compiles a loop and returns the address of its code.
 pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize) -> Option<usize> {
@@ -44,6 +45,8 @@ pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize
         far: far::<C> as *const () as usize,
         leave: leave::<C> as *const () as usize,
         run: run::<C> as *const () as usize,
+        print: print::<C> as *const () as usize,
+        read: read::<C> as *const () as usize,
     };
     let way = |other: usize| {
         if other == nest {
@@ -53,7 +56,7 @@ pub fn compile<C: Cell>(shared: &mut Shared<C>, all: &[Routines<C>], nest: usize
         }
     };
     let scale = size_of::<C>().trailing_zeros();
-    let compiler = Compiler::new(&shared.program.nests, &way, functions, scale);
+    let compiler = Compiler::new(shared.program, &way, functions, scale);
     let jit = &mut shared.learned.jit;
     let (code, exits) = compiler.compile(nest, jit.exits.len())?;
     if jit.memory.is_none() {
@@ -82,7 +85,8 @@ pub unsafe fn enter<C: Cell>(
     // SAFETY: the code keeps to the tape and its margins.
     unsafe {
         let code = std::mem::transmute::<usize, Code<C>>(code);
-        let end = code(cells.add(pointer), cells, cells.add(len), shared);
+        let room = shared.io.room;
+        let end = code(cells.add(pointer), cells, cells.add(len), shared, room);
         if end.is_null() {
             LEFT
         } else {
@@ -128,6 +132,35 @@ unsafe extern "C" fn run<C: Cell>(shared: *mut Shared<C>, pointer: *mut C, nest:
             std::ptr::null_mut()
         } else {
             cells.add(at)
+        }
+    }
+}
+
+/// Prints a byte that there's no room for. Returns nothing if the program has to
+/// stop, and otherwise anything.
+unsafe extern "C" fn print<C: Cell>(shared: *mut Shared<C>, value: u32) -> u64 {
+    // SAFETY: as for `run`.
+    let io = unsafe { &mut *(*shared).io };
+    match io.print(value as u8) {
+        Ok(()) => 1,
+        Err(stop) => {
+            io.stop = Some(stop);
+            0
+        }
+    }
+}
+
+/// Reads a byte into a cell that has this value. Returns one more than its next
+/// value, or nothing if the program has to stop.
+unsafe extern "C" fn read<C: Cell>(shared: *mut Shared<C>, value: u32) -> u64 {
+    // SAFETY: as for `run`.
+    let io = unsafe { &mut *(*shared).io };
+    let mut cell = C::default().plus(value);
+    match io.read(&mut cell) {
+        Ok(()) => u64::from(cell.times(1)) + 1,
+        Err(stop) => {
+            io.stop = Some(stop);
+            0
         }
     }
 }

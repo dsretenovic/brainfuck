@@ -67,6 +67,11 @@ pub(crate) enum Kind {
     /// `Seek` along the same way as in the round before. All but the last
     /// `plus` cells of that way are the same.
     Resume,
+    /// Print `to`. This and the next one are only in the items of a loop that's
+    /// too much for one routine.
+    Output,
+    /// Read `to`.
+    Input,
 }
 
 /// How many bits of a shape each kind takes.
@@ -163,6 +168,16 @@ pub(crate) struct Nest {
     /// Whether it has a loop somewhere that only the steps can run. They're
     /// likely to run what's around that loop too.
     pub leaves: bool,
+    /// Whether it's too much for one routine: [`Long`] says what it does.
+    pub long: bool,
+}
+
+/// What a loop does, whatever its length, also with input and output.
+#[derive(Debug, Default)]
+pub(crate) struct Long {
+    pub items: Vec<(Kind, Item)>,
+    pub window: Window,
+    pub shift: i32,
 }
 
 /// A few values by cell, in order.
@@ -291,6 +306,8 @@ struct Builder {
     depth: usize,
     /// How many items are too many.
     limit: usize,
+    /// Whether there can be input and output.
+    io: bool,
 }
 
 impl Builder {
@@ -308,6 +325,7 @@ impl Builder {
             step: step as u32,
             base,
             limit,
+            io: self.io,
             ..Self::default()
         };
     }
@@ -436,7 +454,7 @@ impl Builder {
                     self.known.0.clear();
                 }
             }
-            let by = program.steps[i].by;
+            let Step { by, action } = *program.original(i)?;
             at = at
                 .checked_add(by)
                 .filter(|at| at.unsigned_abs() < 1 << 28)?;
@@ -447,10 +465,19 @@ impl Builder {
                 index: index as u32,
                 ..Item::default()
             };
-            match program.steps[i].action {
+            match action {
                 Action::Stay => {}
                 Action::Add(plus) | Action::AddClose { amount: plus, .. } => self.add(at, plus),
                 Action::Set(plus) => self.set(at, plus),
+                Action::Output if self.io => {
+                    self.flush();
+                    self.items.push(change(Kind::Output, at, 0, 0, 0));
+                }
+                Action::Input if self.io => {
+                    self.flush();
+                    self.items.push(change(Kind::Input, at, 0, 0, 0));
+                    self.known.remove(at);
+                }
                 Action::Transfer(_) | Action::Move { .. } | Action::Split { .. } => {
                     let t = program.transfer(i)?;
                     let cell = |distance: i32| at.checked_add(distance);
@@ -481,7 +508,7 @@ impl Builder {
                     i = t.end;
                 }
                 Action::Scan { .. } | Action::ReturnScan { .. } => {
-                    let (close, change) = match program.steps[i].action {
+                    let (close, change) = match action {
                         Action::Scan { end, change } => (end as usize, change),
                         Action::ReturnScan { turn, .. } => (turn as usize, 0),
                         _ => return None,
@@ -503,7 +530,7 @@ impl Builder {
                 }
                 Action::Open(_) | Action::Hunt { .. } | Action::Nest(_) => {
                     let inner = by_start.get(i).map(|index| (index, &nests[index]));
-                    let close = match program.steps[i].action {
+                    let close = match action {
                         Action::Nest(index) => nests[index as usize].end,
                         Action::Open(end) | Action::Hunt { end, .. } => end as usize,
                         _ => return None,
@@ -900,17 +927,75 @@ pub(super) fn find(
 ) {
     let mut b = Builder::default();
     for start in steps.rev() {
-        if let Action::Open(end) | Action::Hunt { end, .. } = program.steps[start].action
-            && let Some(mut nest) = Nest::of(&mut b, program, start, end as usize, nests, by_start)
-        {
+        if let Action::Open(end) | Action::Hunt { end, .. } = program.steps[start].action {
+            let end = end as usize;
+            let mut nest = match Nest::of(&mut b, program, start, end, nests, by_start) {
+                Some(nest) => {
+                    by_start.set(start, nests.len());
+                    nest
+                }
+                None if program.whole => Nest::long(start, end),
+                None => continue,
+            };
             nest.id = nests.len();
-            by_start.set(start, nests.len());
             nests.push(nest);
         }
     }
 }
 
+impl Long {
+    /// Works out all of a loop once the loops in it have been found.
+    pub fn of(program: &Program, nest: &Nest) -> Option<Self> {
+        let steps = nest.start + 1..nest.end;
+        let mut by_start = Starts::new(steps.clone());
+        for step in steps.clone() {
+            if let Some(&Step { action, .. }) = program.original(step)
+                && let Action::Nest(index) = action
+            {
+                by_start.set(step, index as usize);
+            }
+        }
+        let mut b = Builder {
+            io: true,
+            ..Builder::default()
+        };
+        b.restart(nest.start + 1, None, usize::MAX);
+        let at = b.steps(program, steps, &program.nests, &by_start)?;
+        let shift = at.checked_add(program.steps[nest.end].by)?;
+        b.reach(shift);
+        b.flush();
+        b.close_window();
+        link(&mut b.items, &program.nests);
+        Some(Self {
+            items: b.items,
+            window: b.first,
+            shift,
+        })
+    }
+}
+
 impl Nest {
+    /// A loop that's too much for one routine.
+    fn long(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            items: [Item::default(); ITEMS],
+            kinds: [Kind::None; ITEMS + 1],
+            shape: 0,
+            window: Window::default(),
+            shift: 0,
+            once: false,
+            search: false,
+            depth: 1,
+            id: 0,
+            bounds: None,
+            repeats: true,
+            leaves: true,
+            long: true,
+        }
+    }
+
     fn of(
         b: &mut Builder,
         program: &Program,
@@ -994,6 +1079,7 @@ impl Nest {
                 Kind::Loop => nests[item.index as usize].leaves,
                 _ => false,
             }),
+            long: false,
         })
     }
 

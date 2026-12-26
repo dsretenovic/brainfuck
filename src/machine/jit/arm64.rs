@@ -18,7 +18,7 @@ impl Register {
 
     pub const fn new(index: usize) -> Self {
         // x0 and x1 are for calls, x16 and x17 for short-lived values. x18
-        // belongs to the system and x19 to x22 are taken, see below.
+        // belongs to the system and x19 to x23 are taken, see below.
         Self(if index < Self::KEPT {
             index as u8 + 2
         } else {
@@ -42,6 +42,10 @@ const FIRST: u32 = 20;
 const END: u32 = 21;
 /// What the compiled code shares with the rest of the engine.
 const SHARED: u32 = 22;
+/// The room for output.
+const ROOM: u32 = 23;
+/// Takes a value to a function, or back.
+const VALUE: u32 = 1;
 /// For values that are only needed for an instruction or two.
 const A: u32 = 16;
 /// Holds 0 when read. As the first number of an addition it's the stack instead.
@@ -341,7 +345,7 @@ impl Assembler {
     pub fn land_at(&mut self, jump: Jump, position: usize) {
         let distance = position as i64 - jump.0 as i64;
         let instruction = &mut self.code[jump.0];
-        let (bits, shift) = if *instruction >> 26 == 0x5 {
+        let (bits, shift) = if matches!(*instruction >> 26, 0x5 | 0x25) {
             (26, 0)
         } else {
             (19, 5)
@@ -422,6 +426,38 @@ impl Assembler {
         self.with(0xaa00_03e0, to.0.into(), 0, POINTER);
     }
 
+    /// Moves the pointer to a place where it was before.
+    pub fn go_to(&mut self, place: Register) {
+        self.with(0xaa00_03e0, POINTER, 0, place.0.into());
+    }
+
+    /// Moves the pointer to `ended` if it's at `began`, and notes there where it
+    /// was.
+    pub fn go_on(&mut self, began: Register, ended: Register) {
+        let (began, ended) = (began.0.into(), ended.0.into());
+        self.with(0xeb00_0000, ZERO, POINTER, began);
+        self.with(0xaa00_03e0, began, 0, POINTER);
+        self.with(0x9a80_0000 | EQUAL << 12, POINTER, ended, POINTER);
+    }
+
+    /// Notes a place that's some cells before the pointer, but not before
+    /// `began`. The way there leads to the left or right.
+    pub fn go_back(&mut self, to: Register, began: Register, cells: i32, left: bool) {
+        self.move_by(to.0.into(), POINTER, -self.bytes(cells));
+        if cells != 0 {
+            let (to, began) = (to.0.into(), began.0.into());
+            self.with(0xeb00_0000, ZERO, to, began);
+            let condition = if left { LESS } else { AT_LEAST };
+            self.with(0x9a80_0000 | condition << 12, to, to, began);
+        }
+    }
+
+    /// The jump is taken if the pointer is at this place.
+    pub fn is_at(&mut self, place: Register) -> Jump {
+        self.with(0xeb00_0000, ZERO, POINTER, place.0.into());
+        self.conditional(EQUAL)
+    }
+
     /// Moves the pointer to a place, if that's further to the left or right.
     pub fn go_beyond(&mut self, place: Register, left: bool) {
         let place = place.0.into();
@@ -434,7 +470,8 @@ impl Assembler {
 /// Going from the engine to compiled code, and back.
 impl Assembler {
     /// The first instructions. The function gets the addresses of the current
-    /// cell, the first one, the one after the last and what's shared.
+    /// cell, the first one, the one after the last, what's shared and the room
+    /// for output.
     pub fn enter(&mut self) {
         // stp x29, x30, [sp, #-FRAME]! and mov x29, sp
         self.emit(0xa980_7bfd | ((-FRAME / 8) as u32 % 128) << 15);
@@ -443,7 +480,8 @@ impl Assembler {
             let (a, b) = (19 + 2 * pair, 20 + 2 * pair);
             self.emit(0xa900_03e0 | (2 + 2 * pair) << 15 | b << 10 | a);
         }
-        for (argument, to) in [POINTER, FIRST, END, SHARED].into_iter().enumerate() {
+        let arguments = [POINTER, FIRST, END, SHARED, ROOM];
+        for (argument, to) in arguments.into_iter().enumerate() {
             self.with(0xaa00_03e0, to, 0, argument as u32);
         }
     }
@@ -503,5 +541,68 @@ impl Assembler {
     pub fn arrive(&mut self) -> Jump {
         self.with(0xaa00_03e0, POINTER, 0, 0);
         self.jump_if_nothing()
+    }
+}
+
+/// Input and output. Neither changes a register that holds a cell.
+impl Assembler {
+    /// Passes the sum of a register and a number to one of these.
+    pub fn pass_sum(&mut self, from: Register, plus: u32) {
+        if plus == 0 {
+            self.with(0x2a00_03e0, VALUE, 0, from.0.into());
+        } else {
+            self.sum(VALUE, from.0.into(), plus);
+        }
+    }
+
+    pub fn pass_known(&mut self, number: u32) {
+        self.number(VALUE, number);
+    }
+
+    /// Prints the value that has just been passed. If there's no room for it,
+    /// the jump is taken instead.
+    pub fn print(&mut self) -> Jump {
+        let (next, end) = (A, u32::from(Register::SPARE.0));
+        // ldp next, end, [ROOM]
+        self.emit(0xa940_0000 | end << 10 | ROOM << 5 | next);
+        self.with(0xeb00_0000, ZERO, next, end);
+        let full = self.conditional(AT_LEAST);
+        // strb value, [next], #1 and str next, [ROOM]
+        self.emit(0x3800_1400 | next << 5 | VALUE);
+        self.emit(0xf900_0000 | ROOM << 5 | next);
+        full
+    }
+
+    /// Calls a function with what's shared and the value that has just been
+    /// passed. The first jump has to lead to [`Assembler::keep_registers`], and
+    /// the second one is taken if the function returns 0.
+    pub fn call_with_value(&mut self, function: usize) -> (Jump, Jump) {
+        self.address(A, function);
+        self.emit(0x9400_0000);
+        (Jump(self.position() - 1), self.jump_if_nothing())
+    }
+
+    /// The last function returned one more than this value.
+    pub fn receive(&mut self, to: Register) {
+        self.emit(0x5100_0400 | u32::from(to.0));
+    }
+
+    /// Runs a function and then restores the registers that it can change.
+    pub fn keep_registers(&mut self) {
+        // stp x29, x30, [sp, #-128]!, and then x2 to x15.
+        self.emit(0xa9b8_7bfd);
+        for pair in 1..8 {
+            let (a, b) = (2 * pair, 2 * pair + 1);
+            self.emit(0xa900_03e0 | (2 * pair) << 15 | b << 10 | a);
+        }
+        self.with(0xaa00_03e0, 0, 0, SHARED);
+        self.emit(0xd63f_0000 | A << 5);
+        for pair in 1..8 {
+            let (a, b) = (2 * pair, 2 * pair + 1);
+            self.emit(0xa940_03e0 | (2 * pair) << 15 | b << 10 | a);
+        }
+        // ldp x29, x30, [sp], #128 and ret
+        self.emit(0xa8c8_7bfd);
+        self.emit(0xd65f_03c0);
     }
 }
