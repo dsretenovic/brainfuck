@@ -245,8 +245,8 @@ impl Default for Patience {
     fn default() -> Self {
         Self {
             steps: 1024,
-            times: 32,
-            extra: 256,
+            times: 4,
+            extra: 4096,
             rounds: 256,
         }
     }
@@ -615,7 +615,7 @@ impl<'a> Program<'a> {
             nest.repeats = false;
         }
         starts.retain(|index| !nests[index].repeats);
-        let blocks = self.find_blocks(&nests, &starts, 0..self.steps.len(), &regions);
+        let blocks = self.find_blocks(&nests, &starts, 0..self.steps.len(), &regions, 0);
         self.regions = regions;
         self.install(nests, known, blocks);
         for nest in 0..known {
@@ -639,7 +639,7 @@ impl<'a> Program<'a> {
             nest.repeats &= alone && nest.start == start;
         }
         starts.retain(|index| !nests[index].repeats);
-        let blocks = self.find_blocks(&nests, &starts, start..end, &[]);
+        let blocks = self.find_blocks(&nests, &starts, start..end, &[], end);
         self.steps[end].action = Action::Repeat {
             start: index(start),
             nest: u32::MAX,
@@ -661,13 +661,15 @@ impl<'a> Program<'a> {
     }
 
     /// Finds steps that always run one after the other. The loops without I/O
-    /// among them have had their turn already.
+    /// among them have had their turn already. Only steps in a loop are worth it,
+    /// and the first ones are up to `looped`.
     fn find_blocks(
         &self,
         nests: &[Nest],
         starts: &Starts,
         steps: Range<usize>,
         all: &[Region],
+        mut looped: usize,
     ) -> Vec<Block> {
         let mut regions = all;
         let mut blocks = Vec::new();
@@ -688,6 +690,7 @@ impl<'a> Program<'a> {
                     continue;
                 }
             }
+            let worth = start < looped;
             let (mut end, mut length) = (start, 0);
             while end < steps.end {
                 end = match self.steps[end].action {
@@ -697,8 +700,11 @@ impl<'a> Program<'a> {
                     | Action::Split { end, .. }
                     | Action::Scan { end, .. }
                     | Action::ReturnScan { turn: end, .. } => end as usize,
-                    Action::Open(_) | Action::Hunt { .. } => {
-                        let Some(index) = starts.get(end) else { break };
+                    Action::Open(close) | Action::Hunt { end: close, .. } => {
+                        let Some(index) = starts.get(end) else {
+                            looped = looped.max(close as usize);
+                            break;
+                        };
                         if nests[index].leaves {
                             inside.push(end + 1..nests[index].end);
                         }
@@ -713,14 +719,15 @@ impl<'a> Program<'a> {
                 } + 1;
                 length += 1;
             }
-            if length >= 4 {
+            if worth && length >= 4 {
                 blocks.extend(Block::of(self, start..end, nests, starts));
             }
             start = end + 1;
         }
         for steps in inside {
             let first = all.partition_point(|region| region.end < steps.start);
-            blocks.extend(self.find_blocks(nests, starts, steps, &all[first..]));
+            let looped = steps.end;
+            blocks.extend(self.find_blocks(nests, starts, steps, &all[first..], looped));
         }
         blocks
     }
@@ -841,9 +848,11 @@ mod tests {
         assert!(matches!(parsed("[--<<++]"), Hunt { end: 3, .. }));
         assert!(matches!(parsed("[--<<+]"), Open(3)));
         assert!(matches!(parsed("[--<<++>]"), Open(3)));
-        // Four steps make a block, unless something has to happen in between.
-        assert!(matches!(step(">+>-[-]>[->+<]", 0), Block(0)));
-        assert!(matches!(step(">+>-.>[->+<]", 0), Add(1)));
+        // Four steps in a loop make a block, unless something has to happen in
+        // between.
+        assert!(matches!(step("[>+>-[-]>[->+<].]", 1), Block(0)));
+        assert!(matches!(step("[>+>-.>[->+<].]", 1), Add(1)));
+        assert!(matches!(step(">+>-[-]>[->+<].", 0), Add(1)));
     }
 
     #[test]
