@@ -216,7 +216,8 @@ impl Draft {
         if self.is_plain(index) {
             worth
         } else {
-            worth + worth / 2
+            // About as long as it takes to compile it.
+            5 * worth
         }
     }
 
@@ -275,14 +276,11 @@ impl Draft {
         if steps < worth {
             return None;
         }
-        if !jit.begun {
-            let wanted = self.first(first, program);
-            let all = self.steps(0..self.loops.len());
-            if all < wanted {
-                self.set_counter(first, more(all, wanted).saturating_add(1));
-                return None;
-            }
-        }
+        let all = if jit.begun {
+            u64::MAX
+        } else {
+            self.steps(0..self.loops.len())
+        };
         let mut repeats = false;
         if self.may_repeat(first, steps) {
             let before = self.counts[first].pointer.replace(pointer);
@@ -296,9 +294,9 @@ impl Draft {
                 return None;
             }
         }
-        let mut chosen = first;
+        let wanted = self.first(first, program);
+        let mut chosen = (all >= wanted).then(|| (first, inside.clone()));
         let mut next = self.loops[first].outer;
-        let mut counted = inside.clone();
         while let Some(outer) = next
             && self.counts[outer].linked.is_none()
         {
@@ -306,8 +304,8 @@ impl Draft {
                 next: end, once, ..
             } = self.loops[outer];
             next = self.loops[outer].outer;
-            steps += self.steps(outer..counted.start) + self.steps(counted.end..end);
-            counted = outer..end;
+            steps += self.steps(outer..inside.start) + self.steps(inside.end..end);
+            inside = outer..end;
             if once {
                 // Its code can't be left for a routine.
                 continue;
@@ -318,14 +316,21 @@ impl Draft {
             {
                 break;
             }
-            (chosen, inside) = (outer, counted.clone());
+            if all >= self.first(outer, program) {
+                chosen = Some((outer, inside.clone()));
+            }
         }
+        let Some((chosen, loops)) = chosen else {
+            // One around it may be ready sooner.
+            self.set_counter(first, more(all, wanted).min(rounds).saturating_add(1));
+            return None;
+        };
         self.counts[chosen].linked = Some(self.runs(chosen));
         let Loop { start, end, .. } = self.loops[chosen];
         Some(Chosen {
             start,
             end,
-            loops: inside,
+            loops,
             repeats,
         })
     }
