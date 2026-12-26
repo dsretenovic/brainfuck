@@ -2,21 +2,23 @@
 //!
 //! It comes from a block that's part of turbofuck. Most programs need no more
 //! than that, so the system's functions for memory aren't even looked up. The
-//! first use of every 16 KB of the block takes about a microsecond, so memory
-//! that's free again goes first.
+//! first use of every 16 KB of the block takes most of a microsecond. So memory
+//! that's free again goes first, and what's small stays together: a large part,
+//! such as the tape, comes from the end of the block.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 /// The default tape fits, and so does everything else most programs need. With
 /// twice as much, turbofuck starts later.
 const SIZE: usize = 12 << 20;
 /// Every part of the block is at least this large, and aligned to it.
 const SMALLEST: usize = 16;
-/// Larger parts aren't used again.
+/// Larger parts aren't used again. They begin where one of these 16 KB does.
 const LARGEST: usize = 1 << 20;
+const PAGE: usize = 1 << 14;
 /// One for each power of two.
 const LISTS: usize = LARGEST.ilog2() as usize + 1;
 
@@ -24,8 +26,11 @@ const LISTS: usize = LARGEST.ilog2() as usize + 1;
 /// the system.
 #[repr(C)]
 pub struct Memory {
-    /// How much of the block has ever been used.
-    used: AtomicUsize,
+    /// The part in the middle of the block that nobody has: how much of the block
+    /// comes before it, and in the upper half how much comes after it.
+    used: AtomicU64,
+    /// How much came before it at most. From there on, it's still full of zeros.
+    touched: AtomicUsize,
     /// The parts that are free again, by size. Each begins with the address of
     /// the next one.
     free: [AtomicPtr<u8>; LISTS],
@@ -35,8 +40,8 @@ pub struct Memory {
 #[repr(align(16))]
 struct Block(UnsafeCell<[u8; SIZE]>);
 
-// SAFETY: `used` only grows, and only one thread at a time has a list, so no two
-// of them get the same part of the block.
+// SAFETY: a thread only gets a part of the block that it has taken off `used` or
+// a list, and only one at a time can do that.
 unsafe impl Sync for Memory {}
 
 /// How much of the block something gets. That's a power of two, so whatever
@@ -53,28 +58,61 @@ fn size(layout: Layout) -> usize {
 impl Memory {
     pub const fn new() -> Self {
         Self {
-            used: AtomicUsize::new(0),
+            used: AtomicU64::new(0),
+            touched: AtomicUsize::new(0),
             free: [const { AtomicPtr::new(ptr::null_mut()) }; LISTS],
             block: Block(UnsafeCell::new([0; SIZE])),
         }
     }
 
-    /// A part of the block that nobody has used, so it's still full of zeros.
+    fn start(&self) -> *mut u8 {
+        self.block.0.get().cast()
+    }
+
+    /// Takes a part that nobody has. Returns nothing if there's no room for it.
     fn take(&self, layout: Layout) -> Option<*mut u8> {
-        // Aligning it can move its start by almost as much as its alignment.
-        let further = Some(layout.align()).filter(|align| *align > SMALLEST);
-        let size = size(layout) + further.unwrap_or(0);
-        let fits = |used| size <= SIZE.saturating_sub(used);
-        if !fits(self.used.load(Ordering::Relaxed)) {
-            return None;
+        let (size, start) = (size(layout), self.start().addr());
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let (before, after) = (used as u32 as usize, (used >> 32) as usize);
+            let (part, now) = if size > LARGEST {
+                let last = (start + SIZE - after).checked_sub(size)?;
+                let part = (last & !(layout.align().max(PAGE) - 1)).checked_sub(start)?;
+                (part, (before, SIZE - part))
+            } else {
+                let part = (start + before).next_multiple_of(layout.align()) - start;
+                (part, (part + size, after))
+            };
+            if now.0 + now.1 > SIZE {
+                return None;
+            }
+            let now = now.0 as u64 | (now.1 as u64) << 32;
+            // Another thread may have been faster.
+            let taken =
+                self.used
+                    .compare_exchange_weak(used, now, Ordering::Acquire, Ordering::Relaxed);
+            match taken {
+                // SAFETY: the part ends inside of the block.
+                Ok(_) => return Some(unsafe { self.start().add(part) }),
+                Err(now) => used = now,
+            }
         }
-        // Another thread may have been faster.
-        let used = self.used.fetch_add(size, Ordering::Relaxed);
-        // SAFETY: the part ends inside of the block.
-        fits(used).then(|| unsafe {
-            let part = self.block.0.get().cast::<u8>().add(used);
-            part.add(part.align_offset(layout.align()))
-        })
+    }
+
+    /// Makes a part larger or smaller where it is, if nobody has what comes after
+    /// it.
+    fn resize(&self, part: *mut u8, from: usize, to: usize) -> bool {
+        let part = part.addr() - self.start().addr();
+        let used = self.used.load(Ordering::Relaxed);
+        let (before, after) = (used as u32 as usize, (used >> 32) as usize);
+        if before != part + from || to > LARGEST || part + to + after > SIZE {
+            return false;
+        }
+        self.touched.fetch_max(before, Ordering::Relaxed);
+        let now = used & !u64::from(u32::MAX) | (part + to) as u64;
+        self.used
+            .compare_exchange(used, now, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
     }
 
     fn list(&self, size: usize) -> Option<&AtomicPtr<u8>> {
@@ -119,7 +157,7 @@ impl Memory {
     }
 
     fn holds(&self, part: *mut u8) -> bool {
-        let start = self.block.0.get().addr();
+        let start = self.start().addr();
         (start..start + SIZE).contains(&part.addr())
     }
 }
@@ -134,8 +172,14 @@ unsafe impl GlobalAlloc for Memory {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        self.take(layout)
-            .unwrap_or_else(|| unsafe { System.alloc_zeroed(layout) })
+        let Some(part) = self.take(layout) else {
+            return unsafe { System.alloc_zeroed(layout) };
+        };
+        let before = part.addr() - self.start().addr();
+        let touched = self.touched.load(Ordering::Relaxed);
+        // SAFETY: that's the start of the part at most.
+        unsafe { part.write_bytes(0, touched.saturating_sub(before).min(layout.size())) };
+        part
     }
 
     unsafe fn dealloc(&self, part: *mut u8, layout: Layout) {
@@ -154,7 +198,7 @@ unsafe impl GlobalAlloc for Memory {
                 return System.realloc(part, layout, new);
             }
             let after = Layout::from_size_align_unchecked(new, layout.align());
-            if size(after) == size(layout) {
+            if size(after) == size(layout) || self.resize(part, size(layout), size(after)) {
                 return part;
             }
             let other = self.alloc(after);
@@ -173,6 +217,12 @@ mod tests {
 
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size, align).unwrap()
+    }
+
+    impl Memory {
+        fn end(&self) -> *mut u8 {
+            self.start().wrapping_add(SIZE)
+        }
     }
 
     #[test]
@@ -200,21 +250,55 @@ mod tests {
                 MEMORY.dealloc(part, layout(LARGEST, 8));
             }
         }
-        assert_eq!(MEMORY.used.load(Ordering::Relaxed), used + LARGEST);
+        assert_eq!(MEMORY.used.load(Ordering::Relaxed), used + LARGEST as u64);
+    }
+
+    #[test]
+    fn small_parts_stay_together() {
+        static MEMORY: Memory = Memory::new();
+        unsafe {
+            let first = MEMORY.alloc(layout(100, 1));
+            let large = MEMORY.alloc_zeroed(layout(LARGEST + 1, 1));
+            let second = MEMORY.alloc(layout(100, 1));
+            assert_eq!(second, first.add(128));
+            assert_eq!(large.align_offset(PAGE), 0);
+            let other = MEMORY.alloc_zeroed(layout(LARGEST + 1, 1));
+            assert!(other.add(LARGEST + 1) <= large && large.add(LARGEST + 1) <= MEMORY.end());
+        }
+    }
+
+    #[test]
+    fn the_last_part_can_grow_and_shrink_where_it_is() {
+        static MEMORY: Memory = Memory::new();
+        unsafe {
+            let first = MEMORY.alloc_zeroed(layout(1 << 16, 1));
+            first.write_bytes(1, 1 << 16);
+            assert_eq!(MEMORY.realloc(first, layout(1 << 16, 1), 100), first);
+            // What it gave back isn't full of zeros, but what comes next is.
+            let second = MEMORY.alloc_zeroed(layout(1 << 17, 1));
+            assert_eq!(second, first.add(128));
+            assert!((0..1 << 17).all(|i| *second.add(i) == 0));
+            assert_eq!(MEMORY.realloc(second, layout(1 << 17, 1), 1 << 18), second);
+            // Now it isn't the last one any more.
+            let third = MEMORY.alloc(layout(100, 1));
+            assert_eq!(third, second.add(1 << 18));
+            assert_ne!(MEMORY.realloc(second, layout(1 << 18, 1), 100), second);
+            assert_eq!(MEMORY.realloc(first, layout(100, 1), 1000).read(), 1);
+        }
     }
 
     #[test]
     fn what_does_not_fit_comes_from_the_system() {
         static MEMORY: Memory = Memory::new();
         unsafe {
-            let all = layout(SIZE - SMALLEST, 8);
+            let all = layout(SIZE - 2 * PAGE, 8);
             let part = MEMORY.alloc_zeroed(all);
             assert!(MEMORY.holds(part));
             let small = MEMORY.alloc(layout(1, 1));
             assert!(MEMORY.holds(small));
-            let other = MEMORY.realloc(small, layout(1, 1), 1000);
+            let other = MEMORY.realloc(small, layout(1, 1), 2 * PAGE);
             assert!(!MEMORY.holds(other));
-            MEMORY.dealloc(other, layout(1000, 1));
+            MEMORY.dealloc(other, layout(2 * PAGE, 1));
             let zeros = MEMORY.alloc_zeroed(all);
             assert!(!MEMORY.holds(zeros));
             MEMORY.dealloc(zeros, all);

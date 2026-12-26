@@ -180,24 +180,29 @@ pub fn help() -> StyledStr {
     command().render_help()
 }
 
-/// The file, if that's all there is on the command line. Most programs start
-/// that way, and clap would take a noticeable part of a short run.
+/// Whether an argument that's alone on the command line names a file. Most
+/// programs start that way, and clap would take a noticeable part of a short run.
 ///
 /// This is the only thing turbofuck reads without clap. Don't add to it:
 /// whatever isn't plainly a file goes to clap, the names of commands included.
-fn only_a_file(argument: &OsStr) -> Option<PathBuf> {
+fn is_only_a_file(argument: &OsStr) -> bool {
     let is_option = argument.as_encoded_bytes().starts_with(b"-") && argument != "-";
     let is_command = COMMANDS.iter().any(|&command| argument == command);
-    (!argument.is_empty() && !is_option && !is_command).then(|| argument.into())
+    !argument.is_empty() && !is_option && !is_command
 }
 
 /// Parses command-line arguments, without the executable's name.
 pub fn parse_args(args: Vec<OsString>) -> Result<CliCommand, clap::Error> {
-    if let [argument] = &args[..]
-        && let Some(file) = only_a_file(argument)
-    {
-        return Ok(CliCommand::Run(file, Settings::default()));
+    match <[OsString; 1]>::try_from(args) {
+        Ok([argument]) if is_only_a_file(&argument) => {
+            Ok(CliCommand::Run(argument.into(), Settings::default()))
+        }
+        Ok(argument) => parse_with_clap(argument.into()),
+        Err(args) => parse_with_clap(args),
     }
+}
+
+fn parse_with_clap(args: Vec<OsString>) -> Result<CliCommand, clap::Error> {
     // Take `--no-color` out before parsing: clap lets a root option stand
     // beside a command only when it's global, and its built-in `help` treats
     // everything after it as a command name. After `--` it's a file name.
@@ -497,8 +502,11 @@ mod tests {
     fn a_file_alone_is_the_same_with_and_without_clap() {
         for file in ["program.bf", "-", "a b", "updat", "žvrk", "help.b"] {
             let full = Arguments::try_parse_from(["turbofuck", file]).unwrap();
-            assert_eq!(full.file, only_a_file(file.as_ref()), "{file}");
-            assert!(full.file.is_some() && full.command.is_none(), "{file}");
+            assert_eq!(full.file, Some(file.into()), "{file}");
+            assert!(
+                full.command.is_none() && is_only_a_file(file.as_ref()),
+                "{file}"
+            );
         }
         for other in [
             "-h",
@@ -511,7 +519,7 @@ mod tests {
             "",
             "-x",
         ] {
-            assert_eq!(only_a_file(other.as_ref()), None, "{other}");
+            assert!(!is_only_a_file(other.as_ref()), "{other}");
         }
         let mut names: Vec<String> = Vec::new();
         for command in command().get_subcommands() {
@@ -521,7 +529,7 @@ mod tests {
         names.sort();
         assert_eq!(names, COMMANDS);
         for name in COMMANDS {
-            assert_eq!(only_a_file(name.as_ref()), None, "{name}");
+            assert!(!is_only_a_file(name.as_ref()), "{name}");
         }
     }
 

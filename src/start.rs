@@ -57,14 +57,17 @@ static MEMORY: Memory = Memory::new();
 /// change, so it works for every function, whatever its parameters are.
 macro_rules! look_up_when_called {
     ($($name:literal)*) => {$(
+        look_up_when_called!($name as "_");
+    )*};
+    ($name:literal as $prefix:literal) => {
         global_asm!(
+            concat!(".globl ", $prefix, $name),
             concat!(".zerofill __DATA,__bss,l_slot_", $name, ",8,3"),
             ".section __TEXT,__cstring,cstring_literals",
             concat!("l_name_", $name, ": .asciz \"", $name, "\""),
             ".text",
-            concat!(".globl _", $name),
             ".p2align 2",
-            concat!("_", $name, ":"),
+            concat!($prefix, $name, ":"),
             concat!("adrp x17, l_slot_", $name, "@PAGE"),
             concat!("add x17, x17, l_slot_", $name, "@PAGEOFF"),
             "ldr x16, [x17]",
@@ -74,7 +77,7 @@ macro_rules! look_up_when_called {
             concat!("add x16, x16, l_name_", $name, "@PAGEOFF"),
             "b l_find",
         );
-    )*};
+    };
 }
 
 // A name that nothing calls any more does no harm, and a function missing here
@@ -86,12 +89,12 @@ look_up_when_called! {
     "_Unwind_GetRegionStart" "_Unwind_GetTextRelBase" "_Unwind_RaiseException"
     "_Unwind_Resume" "_Unwind_SetGR" "_Unwind_SetIP" "__error"
     "_dyld_get_image_header" "_dyld_get_image_name" "_dyld_get_image_vmaddr_slide"
-    "_dyld_image_count" "_exit" "_tlv_atexit" "abort" "bzero" "calloc" "chdir"
+    "_dyld_image_count" "_exit" "_tlv_atexit" "abort" "calloc" "chdir"
     "chroot" "clock_gettime" "close" "closedir" "dirfd" "dispatch_release"
     "dispatch_semaphore_create" "dispatch_semaphore_signal"
     "dispatch_semaphore_wait" "dispatch_time" "dup" "dup2" "execvp" "fcntl" "fork"
-    "free" "fstat" "getcwd" "getenv" "ioctl" "isatty" "malloc" "memcmp" "memcpy"
-    "memmove" "memset" "mmap" "mprotect" "munmap" "nanosleep" "open" "opendir"
+    "free" "fstat" "getcwd" "getenv" "ioctl" "isatty" "malloc" "memcmp"
+    "mmap" "mprotect" "munmap" "nanosleep" "open" "opendir"
     "pause" "pipe" "poll" "posix_memalign" "posix_spawn_file_actions_adddup2"
     "posix_spawn_file_actions_destroy" "posix_spawn_file_actions_init"
     "posix_spawnattr_destroy" "posix_spawnattr_init" "posix_spawnattr_setflags"
@@ -108,6 +111,10 @@ look_up_when_called! {
     "sigemptyset" "signal" "strerror_r" "strlen" "sys_icache_invalidate"
     "sysconf" "waitpid" "write" "writev"
 }
+
+// For more bytes than `bytes` copies or sets by itself.
+look_up_when_called!("memmove" as "_system_");
+look_up_when_called!("memset" as "_system_");
 
 // `find` gets the function's name in x16 and its slot in x17. It keeps every
 // register that can hold an argument, asks the system for the function's
