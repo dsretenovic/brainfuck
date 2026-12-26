@@ -153,6 +153,7 @@ impl Room {
 }
 
 /// Runs a program from start to end.
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
 pub fn run(
     program: &mut Program,
     settings: &Settings,
@@ -434,6 +435,7 @@ struct Run<'a, 'i, 's, 't, C> {
 
 impl<C: Cell> Run<'_, '_, '_, '_, C> {
     /// Runs the program from this place on and returns where it stopped.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn steps<const MODE: u8>(&mut self, mut place: Place) -> Result<Place, Stop> {
         let Self {
             program,
@@ -920,6 +922,7 @@ impl<C: Cell> Tape<'_, C> {
     /// Tests a block together so long searches can use vector instructions.
     /// Leaves the final move and any wrapping to the ordinary bounds check.
     #[inline]
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn find(&self, mut at: usize, stride: isize, wanted: C) -> Result<usize, Edge> {
         if self.cells[at] != wanted {
             // Many scans end on the very next cell.
@@ -1099,6 +1102,7 @@ impl<'a> Input<'a> {
 
     /// The next byte, or nothing once the input has ended.
     #[inline]
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn next(&mut self, output: &mut dyn Output) -> Result<Option<u8>, Stop> {
         if self.waiting.next == self.waiting.end && !self.fill(output)? {
             return Ok(None);

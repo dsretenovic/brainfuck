@@ -1,0 +1,2 @@
+# Keeps the attribute for functions that turbofuck starts with on one line.
+attr_fn_like_width = 85

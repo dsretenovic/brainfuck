@@ -27,7 +27,7 @@ const MOST: usize = 1 << 15;
 // read before anything is written, so all of this also works for `memmove`,
 // unless it moves bytes to the right by less than there are.
 global_asm!(
-    ".text",
+    ".section __TEXT,__start,regular,pure_instructions",
     ".p2align 2",
     concat!(".globl ", name!("memcpy")),
     concat!(".globl ", name!("memmove")),
@@ -89,7 +89,7 @@ global_asm!(
 );
 
 global_asm!(
-    ".text",
+    ".section __TEXT,__start,regular,pure_instructions",
     ".p2align 2",
     concat!(".globl ", name!("bzero")),
     concat!(".globl ", name!("memset")),

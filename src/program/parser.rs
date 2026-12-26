@@ -247,6 +247,7 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
 
     /// Ends a loop, and finds a shortcut for it.
     #[inline(never)]
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn close(&mut self, open: Open, stride: i32, offset: usize) -> Last {
         let start = open.step;
         let steps = &mut self.program.steps;
@@ -305,6 +306,7 @@ impl<'a, const OFFSETS: bool> Parser<'a, OFFSETS> {
 /// Which bytes are commands, and which ones differ from the one before them, with
 /// a bit for each. The first byte always does, and so do all brackets and I/O.
 #[inline]
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
 fn look_at(bytes: &[u8; CHUNK]) -> (u64, u64) {
     let is = |yes: bool| u8::from(yes);
     // [ and ], or , and .

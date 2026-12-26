@@ -33,6 +33,7 @@ mod worker;
 use blocks::Blocks;
 
 /// Standard input, as the program reads it.
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
 pub fn input() -> Box<dyn Read> {
     let stdin = stdin();
     if cfg!(windows) && stdin.is_terminal() {
@@ -44,6 +45,7 @@ pub fn input() -> Box<dyn Read> {
 
 /// Groups what the program prints into blocks, which still go out before
 /// input, on exit and on errors.
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
 pub fn output() -> Box<dyn Output> {
     let stdout = stdout();
     if TIMED || !stdout.is_terminal() {

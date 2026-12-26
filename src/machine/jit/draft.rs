@@ -124,6 +124,7 @@ impl Draft {
     /// Writes all steps into this room, and also returns how many instructions
     /// that takes. Returns nothing if there are too many, or if some move is too
     /// far.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     pub fn new(
         program: &Program,
         functions: &Functions,
@@ -194,6 +195,7 @@ impl Writer<'_> {
 
     /// Ends the program, or lets the steps take over: whoever has just been
     /// called knows which.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn stop(&mut self, jump: Jump) {
         self.code.land(jump);
         self.code.leave_with(ELSEWHERE, self.parts.leave);
@@ -216,6 +218,7 @@ impl Writer<'_> {
     }
 
     /// Writes what the steps up to here rarely need.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn rare(&mut self) {
         for (jump, by, step) in std::mem::take(&mut self.outside) {
             self.code.land(jump);
@@ -277,6 +280,7 @@ impl Writer<'_> {
     /// Checks whether the pointer stays on the tape up to the next bracket. These
     /// steps run one after the other, so it gets to all of their cells.
     #[cold]
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn widen(&mut self, first: usize, before: i32) -> Option<()> {
         let program = self.program;
         let (mut at, mut left, mut right) = (self.at, self.at, self.at);
@@ -480,6 +484,7 @@ impl Writer<'_> {
     }
 
     /// A jump that's taken if the current cell is 0, or none if it never is.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn jump_if_zero(&mut self) -> Option<Jump> {
         match self.number() {
             Some(0) => Some(self.code.jump()),

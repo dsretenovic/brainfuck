@@ -165,6 +165,7 @@ impl Memory {
 // SAFETY: a part of the block is as large and as aligned as it has to be, and
 // nobody else gets it until it's free. The system answers for the rest.
 unsafe impl GlobalAlloc for Memory {
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.reuse(layout)
             .or_else(|| self.take(layout))

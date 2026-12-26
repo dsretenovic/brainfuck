@@ -95,6 +95,7 @@ pub struct Transfer {
 
 impl Transfer {
     /// Works out the loop between two brackets, or says it isn't a transfer.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn work_out(&mut self, program: &Program, start: usize, end: usize) -> Option<()> {
         self.adds.clear();
         self.sets.clear();
@@ -167,6 +168,7 @@ impl Transfer {
 
     /// The most frequent kinds fit in the step itself. Checking the
     /// destinations then has to cover all moves on the way.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn as_action(&self) -> Option<Action> {
         if !self.sets.is_empty() {
             return None;
@@ -306,6 +308,7 @@ pub struct Program<'a> {
 
 impl<'a> Program<'a> {
     /// Parses source code, or returns every bracket that has no partner.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     pub fn parse(source: &'a [u8]) -> Result<Self, Vec<Unmatched>> {
         Parser::<false>::new(source).read().0
     }
@@ -347,6 +350,7 @@ impl<'a> Program<'a> {
     }
 
     /// Prepares a loop without a shortcut.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn end_loop(&mut self, start: usize, end: usize, moves: bool) {
         let stride = self.steps[end].by;
         self.steps[start].action = match self.steps[start + 1..end] {
@@ -402,6 +406,7 @@ impl<'a> Program<'a> {
     }
 
     /// What the loop that starts here does, if it's a transfer.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     pub(crate) fn transfer(&self, start: usize) -> Option<Cow<'_, Transfer>> {
         let (end, adds) = match self.original(start)?.action {
             Action::Transfer(index) => {

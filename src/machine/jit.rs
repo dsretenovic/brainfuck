@@ -204,6 +204,7 @@ impl Draft {
 
     /// How many steps ran in these loops. Those with a routine only count as much
     /// as it takes to call that.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn steps(&self, mut loops: Range<usize>) -> u64 {
         let mut steps = 0;
         while let Some(index) = loops.next() {
@@ -219,6 +220,7 @@ impl Draft {
 
     /// The loop that's worth more than a draft now that the counter of the one
     /// that starts here is over: that one, or one around it.
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     pub fn choose(
         &mut self,
         start: usize,
@@ -304,6 +306,7 @@ impl Draft {
         outer.is_none() && !io && steps < SHORT * self.rounds(index)
     }
 
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn set_counter(&mut self, index: usize, rounds: u64) {
         let set = rounds.min(i32::MAX as u64) as i32;
         self.counts[index].before = self.rounds(index);

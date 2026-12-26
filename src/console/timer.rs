@@ -215,6 +215,7 @@ impl Blocks {
         Self { output }
     }
 
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn write_out(&mut self, block: &mut Block) -> io::Result<()> {
         let waiting = block.waiting();
         // Nothing can be added before this is done.
@@ -244,22 +245,25 @@ impl Write for Blocks {
         Ok(1)
     }
 
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn flush(&mut self) -> io::Result<()> {
         SHARED.with(|block| self.write_out(block))
     }
 }
 
 impl Output for Blocks {
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn room(&self) -> &'static Room {
         &ROOM
     }
 
+    #[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
     fn be_prompt(&mut self) -> io::Result<()> {
         SHARED.with(|block| {
             if !block.early {
                 return Ok(());
             }
-            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            if cfg!(apple_silicon) {
                 // This Mac looks a function up when it's first called, as
                 // `start.rs` says, and `late` isn't allowed to do that.
                 // SAFETY: it's 0 bytes, and there's no file -1.

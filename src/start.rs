@@ -27,6 +27,7 @@ const SIG_IGN: usize = 1;
 
 /// Where the system starts turbofuck.
 #[unsafe(no_mangle)]
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
 extern "C" fn main(count: c_int, arguments: *const *const c_char) -> c_int {
     signal(SIGPIPE, SIG_IGN);
     let count = usize::try_from(count).unwrap_or(0);
@@ -62,10 +63,9 @@ macro_rules! look_up_when_called {
     ($name:literal as $prefix:literal) => {
         global_asm!(
             concat!(".globl ", $prefix, $name),
-            concat!(".zerofill __DATA,__bss,l_slot_", $name, ",8,3"),
-            ".section __TEXT,__cstring,cstring_literals",
+            concat!(".zerofill __DATA,__common,l_slot_", $name, ",8,3"),
+            ".section __TEXT,__start,regular,pure_instructions",
             concat!("l_name_", $name, ": .asciz \"", $name, "\""),
-            ".text",
             ".p2align 2",
             concat!($prefix, $name, ":"),
             concat!("adrp x17, l_slot_", $name, "@PAGE"),
@@ -121,7 +121,7 @@ look_up_when_called!("memset" as "_system_");
 // address, puts that in the slot and goes there. -1 is RTLD_NEXT: look past
 // this program, which has a stand-in under the same name.
 global_asm!(
-    ".text",
+    ".section __TEXT,__start,regular,pure_instructions",
     ".p2align 2",
     "l_find:",
     "stp x29, x30, [sp, #-16]!",

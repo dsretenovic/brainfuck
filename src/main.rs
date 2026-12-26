@@ -1,4 +1,4 @@
-#![cfg_attr(all(target_os = "macos", target_arch = "aarch64", not(test)), no_main)]
+#![cfg_attr(all(apple_silicon, not(test)), no_main)]
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -15,14 +15,14 @@ use turbofuck::update;
 /// How many unmatched brackets are worth listing one by one.
 const LISTED_BRACKETS: usize = 10;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(apple_silicon)]
 mod bytes;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(apple_silicon)]
 mod memory;
-#[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
+#[cfg(all(apple_silicon, not(test)))]
 mod start;
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64", not(test))))]
+#[cfg(not(all(apple_silicon, not(test))))]
 fn main() -> std::process::ExitCode {
     start(std::env::args_os().skip(1).collect()).into()
 }

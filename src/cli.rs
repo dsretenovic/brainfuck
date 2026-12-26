@@ -74,13 +74,7 @@ struct Arguments {
     #[arg(value_name = "FILE", required = true)]
     file: Option<PathBuf>,
     /// Cell value at the end of input: 0, -1 or unchanged
-    #[arg(
-        long,
-        value_name = "VALUE",
-        value_enum,
-        default_value_t,
-        allow_hyphen_values = true
-    )]
+    #[arg(long, value_name = "VALUE", value_enum, default_value_t, allow_hyphen_values = true)]
     eof: Eof,
     /// Cell size in bits: 8, 16 or 32
     #[arg(long, value_name = "BITS", value_enum, default_value_t)]
@@ -192,6 +186,7 @@ fn is_only_a_file(argument: &OsStr) -> bool {
 }
 
 /// Parses command-line arguments, without the executable's name.
+#[cfg_attr(apple_silicon, unsafe(link_section = "__TEXT,__start,regular,pure_instructions"))]
 pub fn parse_args(args: Vec<OsString>) -> Result<CliCommand, clap::Error> {
     match <[OsString; 1]>::try_from(args) {
         Ok([argument]) if is_only_a_file(&argument) => {
